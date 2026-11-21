@@ -7,7 +7,7 @@ const { normalizeSpotlightPriority } = require('./spotlightPriority.service');
 const { buildPublicPulseDialogueFromArticle } = require('./pulseDialogue.service');
 const { getStoryKeys, buildStoryIdentityFilter, UNOWNED_PUBLIC_COPY_FILTER } = require('./articleSlugUniqueness.service');
 const News = require('../models/News');
-const { PUBLIC_COVER_IMAGE_FALLBACK_UNSET } = require('./articleCoverImage.service');
+const { PUBLIC_COVER_IMAGE_FALLBACK_UNSET, getStoredCoverImageUrl } = require('./articleCoverImage.service');
 const { isPubliclyVisibleNewsArticle } = require('./publicArticleVisibility.service');
 const {
   loadTranslationGroupStatus, resolvePersistedTranslationSourceId,
@@ -571,7 +571,11 @@ async function _syncPublicArticleFromNews(newsDoc, options = {}) {
 
   const updateOp = { $set: update };
   if (!pulseDialogue) updateOp.$unset = { pulseDialogue: '' };
-  const clearCoverFallbacks = options.clearCoverFallbacks || coverRemoved;
+  // A content save with no source image isn't permission to erase a cover stored only on the published copy.
+  const keepCopyCover = !getStoredCoverImageUrl({ coverImage }) && (target.hasPublishedCover
+    || (!target.upsert && options.preservePublicationMetadata && !coverRemoved));
+  if (keepCopyCover) delete update.coverImage;
+  const clearCoverFallbacks = !keepCopyCover && (options.clearCoverFallbacks || coverRemoved);
   if (clearCoverFallbacks) {
     updateOp.$unset = { ...updateOp.$unset, ...PUBLIC_COVER_IMAGE_FALLBACK_UNSET };
   }

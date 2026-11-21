@@ -12,6 +12,7 @@ const { logAudit } = require('../lib/audit');
 const { loadRoleForUser, isSafeZoneMasterLocked } = require('../middleware/requireAuth');
 const { evaluateModuleAccess, getFounderModulePolicy } = require('./founderAccessPolicyService');
 const { buildStoryIdentityFilter, getStoryKeys } = require('./articleSlugUniqueness.service');
+const { getStoredCoverImageUrl, hasStoredCoverImage, inheritsCoverImage } = require('./articleCoverImage.service');
 const { buildPublicArticleMatch, publicCopyCandidates } = require('./syncPublicArticleFromNews.service');
 const { isFaithTopicSyncChild } = require('./translationGroupSync.service');
 const { isPubliclyVisibleNewsArticle } = require('./publicArticleVisibility.service');
@@ -50,6 +51,17 @@ function scopeChanged() {
   return Object.assign(new Error('Article save scope changed. Reload and retry.'), {
     status: 409, statusCode: 409, code: 'ARTICLE_SAVE_SCOPE_CHANGED',
   });
+}
+
+function assertPublishedCoverRetained(before, after, explicitRemoval) {
+  if (before.status !== 'published') return;
+  if (explicitRemoval || (after.coverImage?.removed === true && before.coverImage?.removed !== true)
+    || (getStoredCoverImageUrl(before) && !getStoredCoverImageUrl(after))
+    || (hasStoredCoverImage(before) && !hasStoredCoverImage(after))) {
+    throw Object.assign(new Error('Only the Founder may remove a published article cover image.'), {
+      status: 403, statusCode: 403, code: 'PUBLISHED_COVER_REMOVAL_FORBIDDEN',
+    });
+  }
 }
 
 function sameValue(left, right) {
@@ -148,22 +160,29 @@ async function resolveArticleEditAccess(user, session) {
 async function authorizeArticleSave(req, sourceLike, patch = {}, session, {
   publicOnly = false, checkIntent = true, faithTopicOnly = false, publicSync = true, ignoreComputed = false,
   draftTranslation = false, syncDrafts = false, publication = false, newArticle = false, preserveDeletedEditions = false,
-  preservePublicationMetadata = false,
+  preservePublicationMetadata = false, legacyDocument = null,
 } = {}) {
   try {
     const user = await loadArticleMutationActor(req, session, publication ? publicationDenied : saveDenied);
     if (founder(user)) return null;
-    if (publication) await assertPublicationGrant(user, session);
-    if (isSafeZoneMasterLocked()) throw saveDenied();
     const source = plain(sourceLike);
     if (!source) throw scopeChanged();
+    // Dotted legacy fields and nested booleans must be checked after Mongoose casting, before save().
+    const prospective = { ...source, ...patch };
+    const body = req.body || {};
+    const explicitRemoval = body.removeCoverImage === true && (legacyDocument != null || patch.coverImage?.removed === true);
+    // Reject an attempt to install the stored marker directly, not a replacement or echo of an existing marker.
+    const markerOnly = checkIntent && !legacyDocument && !patch.coverImage?.url && source.coverImage?.removed !== true
+      && (body.coverImage?.removed === true || body['coverImage.removed'] === true);
+    assertPublishedCoverRetained(source, legacyDocument ? plain(legacyDocument) : prospective, explicitRemoval || markerOnly);
+    if (publication) await assertPublicationGrant(user, session);
+    if (isSafeZoneMasterLocked()) throw saveDenied();
     if (checkIntent) contentSaveBody(req.body, source, false, { ignoreComputed });
     const { editor, workspace } = await resolveArticleEditAccess(user, session);
     if (!editor && (!workspace || publicOnly)) throw saveDenied();
     if (source.status === 'deleted' || source.deletedAt) throw saveDenied();
     if (publicOnly) return { filter: { _id: source._id, status: source.status, updatedAt: source.updatedAt ?? null } };
 
-    const prospective = { ...source, ...patch };
     const identityFilter = draftTranslation ? buildTranslationGroupIdentityFilter : buildStoryIdentityFilter;
     const records = await News.find({
       $or: [identityFilter(source), identityFilter(prospective)],
@@ -181,7 +200,13 @@ async function authorizeArticleSave(req, sourceLike, patch = {}, session, {
     const groupKeys = new Set(records.flatMap(getStoryKeys));
     if (publication && groupKeys.size > 1) throw publicationDenied();
     const kind = editor ? 'editor' : 'draft';
+    const propagatesEmptyCover = publicSync && patch.coverImage && !getStoredCoverImageUrl(prospective);
     for (const doc of records) {
+      if (propagatesEmptyCover && inheritsCoverImage(source, doc)) {
+        assertPublishedCoverRetained(doc, {
+          ...doc, coverImage: prospective.coverImage, coverImageUrl: prospective.coverImageUrl, imageURL: prospective.imageURL,
+        }, explicitRemoval);
+      }
       if (doc.status === 'deleted' || doc.deletedAt) throw saveDenied();
       if (publication) {
         assertUnprotectedPublication(doc);
@@ -328,6 +353,7 @@ async function authorizeArticleSave(req, sourceLike, patch = {}, session, {
           return {
             filter: { $and: [filter, { _id: copy._id, status: copy.status }] },
             upsert: false,
+            hasPublishedCover: copy.status === 'published' && hasStoredCoverImage(copy),
           };
         }
         const id = new mongoose.Types.ObjectId();

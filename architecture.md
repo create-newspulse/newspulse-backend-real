@@ -1095,7 +1095,14 @@ image as the cover; the article body and gallery remain unchanged. Replacement
 clears that marker. Shared-image editions follow the existing group propagation
 rules, while independently customized edition images are retained.
 Image-only saves preserve existing publication URLs/dates/status, text and
-edition identity, and use the existing Staff save authorization without new grants.
+edition identity. Only the authenticated Founder can remove a published cover.
+Staff with existing save access can still edit content or replace the image.
+The transaction checks the stored status of the selected edition and any
+edition that would inherit its removal before the first write. The same rule
+protects public-only saves and the raw legacy News update, including changes
+through nested or dotted image fields. The legacy route remains single-record;
+use the canonical PUT/PATCH for explicit, synchronized removal. Draft and
+scheduled saves retain their existing permissions.
 
 Creation follows the policy above rather than a blanket `news_edit` requirement;
 existing creator stamping and authorized draft contracts remain intact.

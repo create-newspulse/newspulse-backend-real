@@ -13,7 +13,7 @@ const {
 const { slugifyLocalizedTitle, hasPublishedArticleUrls } = require('../lib/slug');
 const { FAITH_TOPIC_CODES, isFaithCultureCategory } = require('../lib/faithCultureTopics');
 const { normalizeLanguage } = require('../middleware/lang');
-const { COVER_IMAGE_FALLBACK_UNSET, getStoredCoverImageUrl } = require('./articleCoverImage.service');
+const { COVER_IMAGE_FALLBACK_UNSET, getStoredCoverImageUrl, inheritsCoverImage } = require('./articleCoverImage.service');
 
 const SUPPORTED_LANGS = ['en', 'hi', 'gu'];
 
@@ -515,10 +515,7 @@ async function syncTranslationGroupMetadataInSession(doc, options) {
   const coverFallbackCleanupIds = new Set();
   for (const member of writable) {
     const patch = { ...shared };
-    const memberImage = getStoredCoverImageUrl(member);
-    const inheritsImage = member.coverImage?.removed === true
-      ? before.coverImage?.removed === true : !memberImage || memberImage === beforeImage;
-    const syncImage = imageChanged && (inheritsImage || String(member._id) === String(doc._id));
+    const syncImage = imageChanged && (String(member._id) === String(doc._id) || inheritsCoverImage(before, member));
     const clearCoverFallbacks = syncImage && (doc.coverImage?.removed === true || (nextImage && nextImage !== beforeImage));
     if (syncImage) {
       patch.coverImage = doc.coverImage;

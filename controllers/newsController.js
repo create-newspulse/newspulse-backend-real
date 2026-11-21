@@ -196,9 +196,8 @@ exports.updateNews = async (req, res) => {
     const updated = await inArticleTransaction(async session => {
       const doc = await News.findById(id, null, { session });
       if (!doc) return null;
-      const safeBody = contentSaveBody(body, doc, isFounderRole(req.admin?.role));
-      const scope = await authorizeArticleSave(req, doc, safeBody, session, { publicSync: false });
-      scope?.bindNewsDocument(doc);
+      const before = doc.toObject();
+      const safeBody = contentSaveBody(body, before, isFounderRole(req.admin?.role));
       doc.$where = {
         ...(doc.$where || {}),
         status: doc.status,
@@ -209,6 +208,8 @@ exports.updateNews = async (req, res) => {
         translationKey: doc.translationKey ?? null,
       };
       doc.set(safeBody);
+      const scope = await authorizeArticleSave(req, before, safeBody, session, { publicSync: false, legacyDocument: doc });
+      scope?.bindNewsDocument(doc);
       ensureNewsSlugs(doc);
       try {
         await doc.save({ session });

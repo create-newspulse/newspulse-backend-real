@@ -21,6 +21,19 @@ function getStoredCoverImageUrl(doc) {
     || normalizeCoverUrl(doc?.coverImageUrl) || normalizeCoverUrl(doc?.imageURL) || null;
 }
 
+function hasStoredCoverImage(doc) {
+  if (!doc || doc.coverImage?.removed === true) return false;
+  if (getStoredCoverImageUrl(doc)) return true;
+  return [doc.imageUrl, doc.coverImage, doc.image, doc.thumbnail, doc.images?.[0]].some(image =>
+    Boolean(normalizeCoverUrl(typeof image === 'string' ? image : image?.url || image?.src || image?.secure_url)));
+}
+
+function inheritsCoverImage(source, member) {
+  if (member.coverImage?.removed === true) return source.coverImage?.removed === true;
+  const url = getStoredCoverImageUrl(member);
+  return !url || url === getStoredCoverImageUrl(source);
+}
+
 function buildCoverImagePatch(body, previous) {
   if (body.removeCoverImage !== undefined && typeof body.removeCoverImage !== 'boolean') {
     throw Object.assign(new Error('removeCoverImage must be a boolean'), { statusCode: 400 });
@@ -58,6 +71,8 @@ function buildCoverImagePatch(body, previous) {
 module.exports = {
   buildCoverImagePatch,
   getStoredCoverImageUrl,
+  hasStoredCoverImage,
+  inheritsCoverImage,
   COVER_IMAGE_FALLBACK_UNSET,
   PUBLIC_COVER_IMAGE_FALLBACK_UNSET,
 };

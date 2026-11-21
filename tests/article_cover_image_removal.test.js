@@ -1,6 +1,7 @@
 const isolation = require('./helpers/adminPutIsolation');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
 const { installEditorialFixture, seedGroup } = require('./helpers/editorialLifecycleFixture');
 
 const LANGUAGES = ['en', 'hi', 'gu'];
@@ -119,7 +120,7 @@ async function assertCoverReads(state, before, expectedUrl) {
 }
 
 for (const language of LANGUAGES) for (const action of ['keep', 'replace', 'remove']) {
-  test(`published cover ${action} via ${language} PUT preserves editions, publication and reloads`, async context => {
+  test(`Founder published cover ${action} via ${language} PUT preserves editions, publication and reloads`, async context => {
     const state = installCoverFixture(context);
     const source = state.rows.News.find(doc => doc.language === language);
     const before = snapshot(state);
@@ -131,7 +132,7 @@ for (const language of LANGUAGES) for (const action of ['keep', 'replace', 'remo
         coverImageUrl: OLD_COVER, imageURL: OLD_COVER,
       };
     const expectedUrl = action === 'keep' ? OLD_COVER : action === 'replace' ? NEW_COVER : null;
-    const response = await state.request('put', `/api/articles/${source._id}`, body);
+    const response = await state.request('put', `/api/articles/${source._id}`, body, 'founder');
     assert.equal(response.status, 200, response.text);
     assert.equal(response.body.article.coverImage.url, expectedUrl);
     assertCoverState(state, before, expectedUrl);
@@ -153,14 +154,14 @@ test('published cover null, blank and placeholder fields keep the existing image
   const state = installCoverFixture(context);
   const before = snapshot(state);
   for (const body of [
-    { coverImage: null },
+    { coverImage: null, 'coverImage.url': '', image: null, thumbnail: '', images: [] },
     { coverImage: { url: null, publicId: null, alt: null } },
     { coverImage: { url: '  ', publicId: null, alt: null } },
     { coverImageUrl: null, imageURL: '' },
     { coverImageUrl: 'undefined', imageURL: 'null' },
     { removeCoverImage: false },
   ]) {
-    const response = await state.request('put', `/api/articles/${before.News[0]._id}`, body);
+    const response = await state.request('put', `/api/articles/${before.News[0]._id}`, body, 'editor');
     assert.equal(response.status, 200, response.text);
     assertCoverState(state, before, OLD_COVER);
     for (const name of ['News', 'Article']) for (const doc of state.rows[name]) {
@@ -254,12 +255,173 @@ for (const denied of ['unauthenticated', 'missing edit right', 'disabled module'
   });
 }
 
-test('published cover changes retain the existing authorized Editor save scope', async context => {
+function assertRemovalDenied(state, before, response) {
+  assert.equal(response.status, 403, response.text);
+  assert.equal(response.body.code, 'PUBLISHED_COVER_REMOVAL_FORBIDDEN');
+  assert.match(response.body.message || response.body.error, /Founder.*published article cover/i);
+  assert.deepEqual(snapshot(state), before);
+  const writes = state.calls.filter(call => /save|create|update|delete|insert|bulkWrite/i.test(call.method));
+  assert.deepEqual(writes, [], 'not even a group syncVersion write or a queued translation');
+  assert.deepEqual(state.invalidations, []);
+}
+
+test('an authorized Editor cannot remove a published cover through any canonical mount or edition', async context => {
   const state = installCoverFixture(context);
+  const before = snapshot(state);
+  const mounts = ['/api', '/api/admin', '', '/admin-api', '/admin-api/api', '/admin-api/admin',
+    '/admin-api/api/admin', '/api/api', '/api/api/admin'];
+  for (const [i, mount] of mounts.entries()) {
+    const target = (i % 2 ? before.Article : before.News)[i % LANGUAGES.length];
+    const response = await state.request(i % 2 ? 'patch' : 'put', `${mount}/articles/${target._id}`, {
+      title: 'Do not save this either', role: 'founder', isFounder: true,
+      status: 'published', removeCoverImage: true, coverImage: { url: NEW_COVER },
+    }, 'editor');
+    assertRemovalDenied(state, before, response);
+  }
+  for (const body of [{ coverImage: { removed: true } }, { 'coverImage.removed': true }]) {
+    const response = await state.request('patch', `/api/articles/${before.News[2]._id}`, body, 'editor');
+    assertRemovalDenied(state, before, response);
+  }
+});
+
+test('Editor Save Update can edit content and replace a published cover without republishing', async context => {
+  const state = installCoverFixture(context);
+  const before = snapshot(state);
+  const edition = before.News[1];
+  const content = `${edition.content}<p>Correction</p>`;
+  const response = await state.request('put', `/api/articles/${edition._id}`, {
+    content, imageURL: NEW_COVER, removeCoverImage: false,
+  }, 'editor');
+  assert.equal(response.status, 200, response.text);
+  assert.equal(response.body.article.content, content);
+  assertPreserved(state, before, edition._id);
+  for (const doc of [...state.rows.News, ...state.rows.Article]) assert.equal(doc.coverImage.url, NEW_COVER);
+});
+
+test('public-only compatibility save denies Editor removal before writing the Article', async context => {
+  const state = installCoverFixture(context);
+  state.rows.News = [];
+  const copy = state.rows.Article[2];
+  delete copy.sourceNewsId;
+  const before = snapshot(state);
+  const response = await state.request('patch', `/api/admin/articles/${copy._id}`, { removeCoverImage: true }, 'editor');
+  assertRemovalDenied(state, before, response);
+});
+
+test('a stale draft read cannot authorize removing a now-published public-only cover', async context => {
+  const state = installCoverFixture(context);
+  state.rows.News = [];
+  const copy = state.rows.Article[0];
+  delete copy.sourceNewsId;
+  copy.status = 'draft';
+  const before = snapshot(state);
+  const start = mongoose.startSession;
+  context.mock.method(mongoose, 'startSession', async () => {
+    copy.status = before.Article[0].status = 'published';
+    return start();
+  });
+  const response = await state.request('put', `/api/articles/${copy._id}`, { removeCoverImage: true }, 'editor');
+  assertRemovalDenied(state, before, response);
+});
+
+test('legacy single-record writes reject explicit, nested, dotted and empty removals after casting', async context => {
+  const state = installCoverFixture(context);
+  state.realNewsDocuments = true;
+  const before = snapshot(state);
+  const requests = [
+    { removeCoverImage: true },
+    { coverImage: { url: NEW_COVER, removed: true } },
+    { 'coverImage.removed': 'true' },
+    { 'coverImage.url': '', coverImageUrl: ' ', imageURL: null },
+    { coverImage: null, coverImageUrl: null, imageURL: '' },
+  ];
+  for (const [i, body] of requests.entries()) {
+    const prefix = i % 2 ? '/api/api/news' : '/api/news';
+    const response = await state.request(i % 2 ? 'patch' : 'put', `${prefix}/${before.News[i % 3]._id}`, body, 'editor');
+    assertRemovalDenied(state, before, response);
+  }
+  const legacy = state.rows.News[0];
+  for (const key of ['coverImage', 'coverImageUrl', ...LEGACY_IMAGE_FIELDS]) delete legacy[key];
+  const legacyOnly = snapshot(state);
+  const response = await state.request('patch', `/api/news/${legacy._id}`, { imageURL: '' }, 'editor');
+  assertRemovalDenied(state, legacyOnly, response);
+});
+
+test('legacy Editor replacement and Founder removal stay single-record writes', async context => {
+  const state = installCoverFixture(context);
+  const before = snapshot(state);
+  const path = `/api/news/${before.News[2]._id}`;
+  const replace = await state.request('put', path, { 'coverImage.url': NEW_COVER }, 'editor');
+  assert.equal(replace.status, 200, replace.text);
+  assert.equal(state.rows.News[2].coverImage.url, NEW_COVER);
+  const remove = await state.request('patch', path, { coverImage: { removed: true, url: null },
+    coverImageUrl: null, imageURL: null }, 'founder');
+  assert.equal(remove.status, 200, remove.text);
+  assert.equal(state.rows.News[2].coverImage.removed, true);
+  assert.deepEqual(state.rows.News.slice(0, 2), before.News.slice(0, 2));
+  assert.deepEqual(state.rows.Article, before.Article);
+});
+
+for (const status of ['draft', 'scheduled']) {
+  test(`Editor removal retains existing ${status} permissions without a published edition`, async context => {
+    const state = installCoverFixture(context);
+    for (const doc of [...state.rows.News, ...state.rows.Article]) {
+      doc.status = status;
+      doc.workflowStage = status.toUpperCase();
+      doc.publishedAt = null;
+      doc.scheduledAt = status === 'scheduled' ? new Date('2099-01-01') : null;
+    }
+    const before = snapshot(state);
+    const response = await state.request('put', `/api/articles/${before.News[1]._id}`, { removeCoverImage: true }, 'editor');
+    assert.equal(response.status, 200, response.text);
+    assertPreserved(state, before);
+    for (const [i, doc] of state.rows.News.entries()) {
+      assert.equal(doc.coverImage.removed, true);
+      assert.deepEqual(doc.scheduledAt, before.News[i].scheduledAt);
+    }
+  });
+}
+
+test('a draft save sees a newly published inheriting sibling before any writes', async context => {
+  const state = installCoverFixture(context);
+  for (const row of [...state.rows.News, ...state.rows.Article]) row.status = 'draft';
+  const before = snapshot(state);
+  const start = mongoose.startSession;
+  context.mock.method(mongoose, 'startSession', async () => {
+    for (const name of ['News', 'Article']) state.rows[name][2].status = before[name][2].status = 'published';
+    return start();
+  });
+  const response = await state.request('put', `/api/articles/${before.News[0]._id}`, { removeCoverImage: true }, 'editor');
+  assertRemovalDenied(state, before, response);
+});
+
+test('a published sibling with an independent cover does not block removal from a draft', async context => {
+  const state = installCoverFixture(context);
+  for (const [i, doc] of state.rows.News.entries()) {
+    const copy = state.rows.Article[i];
+    copy.status = doc.status = i === 2 ? 'published' : 'draft';
+    copy.publishedAt = doc.publishedAt = i === 2 ? doc.publishedAt : null;
+    if (i === 2) for (const row of [doc, copy]) {
+      row.coverImage.url = row.coverImageUrl = row.imageURL = NEW_COVER;
+    }
+  }
   const before = snapshot(state);
   const response = await state.request('put', `/api/articles/${before.News[0]._id}`, { removeCoverImage: true }, 'editor');
   assert.equal(response.status, 200, response.text);
-  assertCoverState(state, before, null);
+  assert.equal(state.rows.News[0].coverImage.removed, true);
+  assert.equal(state.rows.News[2].coverImage.url, NEW_COVER);
+  assert.equal(state.rows.Article[2].coverImage.url, NEW_COVER);
+});
+
+for (const role of ['editor', 'founder']) test(`an ordinary ${role} save retains a cover stored only on the published projection`, async context => {
+  const state = installCoverFixture(context);
+  const source = state.rows.News[1];
+  for (const key of ['coverImage', 'coverImageUrl', 'imageURL', ...LEGACY_IMAGE_FIELDS]) delete source[key];
+  const oldCover = structuredClone(state.rows.Article[1].coverImage);
+  const response = await state.request('put', `/api/articles/${source._id}`, { content: '<p>Edited text</p>' }, role);
+  assert.equal(response.status, 200, response.text);
+  assert.deepEqual(state.rows.Article[1].coverImage, oldCover);
+  assert.equal(state.rows.Article[1].content, '<p>Edited text</p>');
 });
 
 test('published cover removal flag rejects non-boolean values without writes', async context => {
