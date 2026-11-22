@@ -45,6 +45,18 @@ before editing, moving, or removing either kind of compatibility code.
 
 ## HTTP surfaces
 
+`GET /api/public/trending-topics` is a read-only legacy shortcut projection. In its
+`success/data.items` envelope, `data.destinationPolicyVersion: 1` identifies items
+with both the unchanged stored `href` and the effective `publicHref`.
+[The destination policy](./lib/trendingTopicDestinations.js) gives an explicit
+`founderOverrideHref` first priority, then the nine Founder-approved public
+destinations, then the unclassified legacy path (or a search fallback).
+`destinationSource` describes that decision, **not** historical authorship;
+`data.source` describes availability only. Overrides are exact internal paths and
+must only be set by a future Founder-authorized action, never inferred or backfilled.
+There is no new writer. The public GET does not seed or repair records. Editorial
+`/topic/<slug>` selections are a separate contract.
+
 Representative routes below are not the full inventory. The server also mounts
 compatibility paths under `/admin-api` and other prefixes; preserve those
 contracts rather than inferring a route's URL from its file name.
