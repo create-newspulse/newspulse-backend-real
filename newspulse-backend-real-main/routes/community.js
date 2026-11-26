@@ -1,6 +1,7 @@
 const express = require('express');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { getCommunitySettings } = require('../../services/communitySettingsService');
+const { requireLegacyIntakeOpen } = require('../../middleware/reporterClosure');
 
 const router = express.Router();
 // GET /api/community/settings (public)
@@ -23,22 +24,8 @@ router.get('/settings', async (req, res) => {
 });
 
 // POST /api/community/submissions (public)
-router.post('/submissions', async (req, res) => {
+router.post('/submissions', requireLegacyIntakeOpen, async (req, res) => {
   try {
-    // Enforce settings toggles
-    try {
-      const { getCommunitySettings } = require('../../services/communitySettingsService');
-      const settings = await getCommunitySettings();
-      if (!settings.communityReporterEnabled || !settings.allowNewSubmissions) {
-        return res.status(503).json({
-          ok: false,
-          code: 'COMMUNITY_CLOSED',
-          message: 'Community Reporter submissions are currently closed.',
-        });
-      }
-    } catch (cfgErr) {
-      // continue if settings service fails
-    }
     const { name, userName, email, location, category, headline, body, story, storyText, content, mediaLink, mediaUrl, age, ageGroup, acceptTerms } = req.body || {};
 
     const bodyText = (story || storyText || content || body || '').toString().trim();

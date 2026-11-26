@@ -215,6 +215,17 @@ preserves canonical handlers and cannot police an old instance or a different
 proxy. While any of those prerequisites are unknown, keep private access, intake
 and sensitive editorial operations closed, including during rollback.
 
+For a Reporter-disabled release, keep **Community Reporter**, **Reporter Portal**
+and **Youth Pulse Submissions** closed together. Both Backend entry points apply
+[the closure check](./middleware/reporterClosure.js) before body parsers. It reads
+effective settings per sensitive request and denies access if that read fails.
+Intake and Portal paths honor their own availability settings. With all three
+closed, Reporter-specific editorial reads/writes, journalist applications and
+logout are also denied; a denied logout did **not** revoke a session. The primary
+entry point applies the same decision to admitted versioned operations, including
+Reporter article actions. Ordinary CMS publishing/saves, Founder controls and
+public news are not gated. This does not close another origin, old worker or cache.
+
 ## Public Site Settings
 
 Public Site Settings are an active backend capability.

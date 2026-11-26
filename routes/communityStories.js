@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const News = require('../models/News');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { readCommunityStoryLanguage } = require('../middleware/lang');
+const { requireLegacyIntakeOpen, requirePortalOpen } = require('../middleware/reporterClosure');
 const {
   COMMUNITY_REPORTER_CATEGORIES,
   extractSubmissionAttachments,
@@ -33,16 +34,8 @@ async function fetchSubmissionMap(ids) {
 }
 
 // GET /api/community/stories/my
-router.get('/stories/my', requireQueueAccess, async (req, res) => {
+router.get('/stories/my', requirePortalOpen, requireQueueAccess, async (req, res) => {
   try {
-    // Toggle: My Stories portal availability
-    try {
-      const { getCommunitySettings } = require('../services/communitySettingsService');
-      const settings = await getCommunitySettings();
-      if (!settings.allowMyStoriesPortal) {
-        return res.status(503).json({ ok: false, message: 'My Community Stories portal is currently unavailable.' });
-      }
-    } catch (_) {}
     // Auth user (admin/founder). For community ownership filtering we match submission reporterEmail if available.
     const currentEmail = req.admin?.email?.toLowerCase();
 
@@ -165,16 +158,8 @@ module.exports = router;
 
 // --- Submit a community/journalist story ---
 // POST /api/community/stories/submit
-router.post('/stories/submit', readCommunityStoryLanguage, async (req, res) => {
+router.post('/stories/submit', requireLegacyIntakeOpen, readCommunityStoryLanguage, async (req, res) => {
   try {
-    // Enforce global toggles on submissions
-    try {
-      const { getCommunitySettings } = require('../services/communitySettingsService');
-      const settings = await getCommunitySettings();
-      if (!settings.communityReporterEnabled || !settings.allowNewSubmissions) {
-        return res.status(503).json({ ok: false, code: 'COMMUNITY_CLOSED', message: 'Community Reporter submissions are currently closed.' });
-      }
-    } catch (_) {}
     const body = req.body || {};
     const deskMeta = inferSubmissionDeskMetadata(body);
     const {
@@ -245,16 +230,7 @@ router.post('/stories/submit', readCommunityStoryLanguage, async (req, res) => {
       return res.status(400).json({ ok: false, code: 'REPORTER_NOT_FOUND', message: 'Reporter profile not found' });
     }
 
-    const initialStatus = await (async () => {
-      try {
-        const { getCommunitySettings } = require('../services/communitySettingsService');
-        const s = await getCommunitySettings();
-        if (deskMeta.isYouthPulse) return 'NEW';
-        return s.safeModeManualReviewOnly ? 'pending' : 'UNDER_REVIEW';
-      } catch (_) {
-        return deskMeta.isYouthPulse ? 'NEW' : 'UNDER_REVIEW';
-      }
-    })();
+    const initialStatus = deskMeta.isYouthPulse ? 'NEW' : (req.reporterPortalState.safeModeManualReviewOnly ? 'pending' : 'UNDER_REVIEW');
 
     const attachments = extractSubmissionAttachments(body);
 

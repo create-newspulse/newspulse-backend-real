@@ -23,7 +23,9 @@ const {
   buildAgeGroupValidationResponse,
   normalizeAgeGroup,
 } = require('../services/communitySubmissionAgeGroup');
-const { getEffectiveCommunityAccessState } = require('../services/communityAccessToggleService');
+const {
+  requireOptionalReporterIntakeOpen, requirePortalOpen: requireReporterPortalOpen, verificationUploadUnavailable,
+} = require('../middleware/reporterClosure');
 // NOTE: Phase-1 /submit handler is implemented inline below for clarity and
 // to keep it fully aligned with the public form payload.
 const { requireAdminModule } = require('../middleware/adminAuth');
@@ -43,38 +45,6 @@ function logReporterContactPipeline(payload) {
     console.log('[reporter-contact-pipeline]', { stage: payload.stage });
   } catch (_) {}
 }
-async function requireCommunityReporterOpen(req, res, next) {
-  try {
-    const state = await getEffectiveCommunityAccessState();
-    if (state.communityReporterClosed) {
-      return res.status(503).json({
-        ok: false,
-        code: 'COMMUNITY_REPORTER_CLOSED',
-        message: 'Community Reporter is currently closed.',
-      });
-    }
-    return next();
-  } catch (err) {
-    return next(err);
-  }
-}
-
-async function requireReporterPortalOpen(req, res, next) {
-  try {
-    const state = await getEffectiveCommunityAccessState();
-    if (state.reporterPortalClosed) {
-      return res.status(503).json({
-        ok: false,
-        code: 'REPORTER_PORTAL_CLOSED',
-        message: 'Reporter Portal is currently closed.',
-      });
-    }
-    return next();
-  } catch (err) {
-    return next(err);
-  }
-}
-
 function getAuthenticatedReporterOwner(req, fallbackReporterId) {
   if (!req.reporterPortal) return { reporterId: fallbackReporterId || undefined };
   return { ...authenticatedOwnerFields(req.reporterPortal), reporterId: req.reporterPortal.reporterId };
@@ -90,11 +60,7 @@ function submissionBody(req) {
 // POST /api/community-reporter/upload-id
 // Temporarily disabled. Future uploads must belong to a Journalist Desk application/verification record;
 // do not reopen this standalone public endpoint.
-router.post('/upload-id', (_req, res) => res.status(404).json({
-  ok: false,
-  code: 'JOURNALIST_VERIFICATION_NOT_AVAILABLE',
-  message: 'Journalist verification is not currently available.',
-}));
+router.post('/upload-id', verificationUploadUnavailable);
 router.get('/id-documents/:filename', requireAdminModule('communityReporterQueue'), downloadReporterDocument);
 
 // POST /api/public/community-reporter/:id/withdraw
@@ -132,7 +98,7 @@ function externalStatus(internal) {
 }
 
 // POST /api/community-reporter/submissions (public; authenticated reporter ownership is optional)
-router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
+router.post('/submissions', requireOptionalReporterIntakeOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
     const body = submissionBody(req);
     const deskMeta = inferSubmissionDeskMetadata(body);
@@ -361,7 +327,7 @@ router.get('/reporter-stories', requireReporterPortalOpen, requireReporterPortal
 
 // Phase 1 endpoints (public): submit + list by email
 // POST /api/community-reporter/submit
-router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
+router.post('/submit', requireOptionalReporterIntakeOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
     const body = submissionBody(req);
     const deskMeta = inferSubmissionDeskMetadata(body);

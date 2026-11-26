@@ -6,6 +6,7 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const { createExpressSessionStore } = require('../lib/expressSessionStore');
 const { readCommunityStoryLanguage } = require('../middleware/lang');
+const { requirePortalOperationOpen } = require('../middleware/reporterClosure');
 
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { ownedSubmissionFilter: buildReporterOwnershipFilter, authenticatedOwnerFields, reporterStoryFields } = require('../services/reporterSubmissionAccess');
@@ -34,7 +35,6 @@ const {
 } = require('../services/communitySubmissionWorkflow');
 const {
   requireReporterPortalAuth,
-  requireReporterPortalOpen,
   REPORTER_PORTAL_COOKIE_NAME,
   REPORTER_PORTAL_LOGIN_CHALLENGE_COOKIE_NAME,
 } = require('../middleware/reporterPortalAuth');
@@ -469,6 +469,7 @@ function redirectLoopbackReporterHost(req, res, next) {
   return next();
 }
 
+router.use(requirePortalOperationOpen);
 router.use(redirectLoopbackReporterHost);
 router.use(reporterSessionMiddleware);
 router.use((req, _res, next) => {
@@ -1387,7 +1388,7 @@ async function loadOwnedSubmissions(reporter) {
   return allowOwnerDrafts(CommunitySubmission.find(filter), reporter).sort({ createdAt: -1 }).lean();
 }
 
-router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, res) => {
+router.post('/auth/request-login-otp', async (req, res) => {
   let createdOtpRecord = null;
   let email = '';
   try {
@@ -1619,7 +1620,7 @@ router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, re
   }
 });
 
-router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res) => {
+router.post('/auth/verify-login-otp', async (req, res) => {
   try {
     const email = normalizeEmail(req.body && req.body.email);
     const otp = String(req.body && (req.body.otp || req.body.code) || '').trim();
@@ -1790,8 +1791,7 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
   }
 });
 
-// Logout only removes authority. A closed portal or stale first credential
-// must not keep a different presented credential signed in.
+// Outside the full Reporter hold, logout revokes every presented credential, even if the Portal alone is closed.
 router.post('/auth/logout', async (req, res) => {
   try {
     const revoked = await logoutReporterCredentials([getReporterBearerToken(req), getReporterPortalCookieToken(req)], req.session?.reporter);
@@ -1807,7 +1807,7 @@ router.post('/auth/logout', async (req, res) => {
   }
 });
 
-router.get('/profile', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.get('/profile', requireReporterPortalAuth, async (req, res) => {
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
@@ -1820,7 +1820,7 @@ router.get('/profile', requireReporterPortalOpen, requireReporterPortalAuth, asy
   }
 });
 
-router.patch('/profile', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.patch('/profile', requireReporterPortalAuth, async (req, res) => {
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
@@ -1860,7 +1860,7 @@ router.patch('/profile', requireReporterPortalOpen, requireReporterPortalAuth, a
   }
 });
 
-router.post('/profile/email/request-change', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.post('/profile/email/request-change', requireReporterPortalAuth, async (req, res) => {
   let createdChallenge;
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
@@ -1922,7 +1922,7 @@ router.post('/profile/email/request-change', requireReporterPortalOpen, requireR
   }
 });
 
-router.post('/profile/email/confirm-change', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.post('/profile/email/confirm-change', requireReporterPortalAuth, async (req, res) => {
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
@@ -2003,7 +2003,7 @@ router.post('/profile/email/confirm-change', requireReporterPortalOpen, requireR
   }
 });
 
-router.get('/auth/challenge-session', requireReporterPortalOpen, async (req, res) => {
+router.get('/auth/challenge-session', async (req, res) => {
   try {
     const requestedEmail = normalizeEmail(req.query?.email || req.body?.email || '');
     const pendingResult = await resolveReporterPendingLoginChallenge(req, requestedEmail || null, {
@@ -2073,7 +2073,7 @@ router.get('/auth/challenge-session', requireReporterPortalOpen, async (req, res
   }
 });
 
-router.get('/auth/session', requireReporterPortalOpen, async (req, res) => {
+router.get('/auth/session', async (req, res) => {
   const handleVerifiedSession = async () => {
     logReporterAuth('session', buildReporterDataLogContext(req, {
       route: '/api/reporter-auth/session',
@@ -2214,7 +2214,7 @@ router.get('/auth/session', requireReporterPortalOpen, async (req, res) => {
   }
 });
 
-router.get('/dashboard/summary', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.get('/dashboard/summary', requireReporterPortalAuth, async (req, res) => {
   try {
     logReporterDashboard('stats', buildReporterDataLogContext(req, {
       route: '/api/reporter-portal/dashboard/summary',
@@ -2242,7 +2242,7 @@ router.get('/dashboard/summary', requireReporterPortalOpen, requireReporterPorta
   }
 });
 
-router.get('/submissions/stats', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.get('/submissions/stats', requireReporterPortalAuth, async (req, res) => {
   try {
     logReporterDashboard('stats', buildReporterDataLogContext(req, {
       route: '/api/reporter-portal/submissions/stats',
@@ -2270,7 +2270,7 @@ router.get('/submissions/stats', requireReporterPortalOpen, requireReporterPorta
   }
 });
 
-router.get('/submissions', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.get('/submissions', requireReporterPortalAuth, async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query && req.query.page || '1', 10), 1);
     const limit = Math.min(Math.max(parseInt(req.query && req.query.limit || '20', 10), 1), 100);
@@ -2322,7 +2322,7 @@ router.get('/submissions', requireReporterPortalOpen, requireReporterPortalAuth,
   }
 });
 
-router.get('/submissions/:id', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.get('/submissions/:id', requireReporterPortalAuth, async (req, res) => {
   try {
     const id = String(req.params && req.params.id || '').trim();
     if (!mongoose.isValidObjectId(id)) {
@@ -2342,7 +2342,7 @@ router.get('/submissions/:id', requireReporterPortalOpen, requireReporterPortalA
   }
 });
 
-router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
+router.post('/submissions', requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
@@ -2468,7 +2468,7 @@ router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth
   }
 });
 
-router.patch('/submissions/:id', requireReporterPortalOpen, requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
+router.patch('/submissions/:id', requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
   try {
     const id = String(req.params && req.params.id || '').trim();
     if (!mongoose.isObjectIdOrHexString(id)) {

@@ -80,6 +80,7 @@ function createReporterRuntimeContract(root) {
 
     // Continue in this process before body parsing. Existing path-based policy sees the
     // canonical path and the original query. Never redirect or retry upstream.
+    req.reporterRuntimeOperation = true;
     req.url = `/api${suffix}${q === -1 ? '' : req.url.slice(q)}`;
     req.originalUrl = req.url;
     return next();

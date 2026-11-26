@@ -516,6 +516,7 @@ const { getEffectiveCommunityAccessState } = require('./services/communityAccess
 const { langMiddleware } = require('./middleware/lang');
 const { createRequestTimingMiddleware } = require('./lib/timingDiagnostics');
 const { createReporterRuntimeContract, prepareReporterRuntimeResponse } = require('./middleware/reporterRuntimeContract');
+const { reporterClosureAdmission } = require('./middleware/reporterClosure');
 
 const app = express();
 
@@ -887,6 +888,7 @@ app.use('/public-api/broadcast', _publicBroadcastCorsOverride);
 app.options('*', cors(corsOptions));
 app.use(shutdownAdmission());
 app.use(createReporterRuntimeContract());
+app.use(reporterClosureAdmission);
 
 // Request logging for Broadcast Center (helps diagnose method/path mismatches like 405).
 app.use((req, res, next) => {

@@ -22,7 +22,7 @@ const {
   buildAgeGroupValidationError,
   normalizeAgeGroup,
 } = require('../services/communitySubmissionAgeGroup');
-const { getEffectiveCommunityAccessState } = require('../services/communityAccessToggleService');
+const { requireLegacyIntakeOpen, requireYouthOpen } = require('../middleware/reporterClosure');
 const router = express.Router();
 
 function shouldLogYouthPulsePublic() {
@@ -181,15 +181,6 @@ function buildPublicSubmissionValidationResponse(fieldErrors) {
 
 async function createYouthPulseSubmission(req, res) {
   try {
-    const accessState = await getEffectiveCommunityAccessState();
-    if (accessState.youthPulseSubmissionsClosed) {
-      return res.status(403).json({
-        ok: false,
-        success: false,
-        message: 'Youth Pulse submissions are temporarily closed.',
-      });
-    }
-
     logYouthPulsePublic('request_received', summarizeYouthPulsePayload(req.body || {}));
 
     const parsed = validateYouthPulsePublicPayload(req.body || {});
@@ -251,11 +242,11 @@ async function createYouthPulseSubmission(req, res) {
   }
 }
 
-router.post('/youth-pulse/submissions', createYouthPulseSubmission);
-router.post('/submissions/youth-pulse', createYouthPulseSubmission);
+router.post('/youth-pulse/submissions', requireYouthOpen, createYouthPulseSubmission);
+router.post('/submissions/youth-pulse', requireYouthOpen, createYouthPulseSubmission);
 
 // Phase-1 public submission endpoint (POST /api/community/submissions)
-router.post('/submissions', validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
+router.post('/submissions', requireLegacyIntakeOpen, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
     const b = req.body || {};
     const deskMeta = inferSubmissionDeskMetadata(b);

@@ -124,6 +124,8 @@ console.log('🔓 CORS enabled. Allowed origins:', allowedOrigins);
 
 // Global CORS handled above via 'cors' package
 
+app.use(require('../middleware/reporterClosure').reporterClosureAdmission);
+
 // Parse incoming JSON requests
 app.use(express.json());
 

@@ -23,7 +23,8 @@ function shouldBypassStorageReads() {
   return (
     process.env.NODE_ENV === 'test' &&
     process.env.NEWSPULSE_ENABLE_TOGGLE_QUERY_IN_TESTS !== '1' &&
-    (!mongoose.connection || mongoose.connection.readyState !== 1)
+    // In-memory auth fixtures can set readyState without ever attaching a MongoClient.
+    (!mongoose.connection || mongoose.connection.readyState !== 1 || !mongoose.connection.getClient())
   );
 }
 

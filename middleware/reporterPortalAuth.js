@@ -1,10 +1,9 @@
-const { getEffectiveCommunityAccessState } = require('../services/communityAccessToggleService');
 const { canonicalMailbox, isDbReady } = require('../services/reporterPortalAccount');
+const { REPORTER_PORTAL_COOKIE_NAME, requirePortalOpen: requireReporterPortalOpen } = require('./reporterClosure');
 const {
   isReporterSessionToken, validateReporterSessionToken, validateExpressReporterSession, validateLegacyReporterToken,
 } = require('../services/reporterPortalSessionService');
 
-const REPORTER_PORTAL_COOKIE_NAME = 'reporter_portal_session';
 const REPORTER_PORTAL_LOGIN_CHALLENGE_COOKIE_NAME = 'reporter_portal_login_challenge';
 
 function getBearerToken(req) {
@@ -22,17 +21,6 @@ function getReporterLoginChallengeCookieToken(req) {
 
 function getReporterPortalToken(req) {
   return getBearerToken(req) || getReporterPortalCookieToken(req);
-}
-
-async function requireReporterPortalOpen(req, res, next) {
-  try {
-    const state = await getEffectiveCommunityAccessState();
-    req.reporterPortalState = state;
-    if (state && (state.reporterPortalClosed || state.allowMyStoriesPortal === false || state.reporterPortalEnabled === false)) {
-      return res.status(503).json({ ok: false, code: 'REPORTER_PORTAL_CLOSED', message: 'Reporter Portal is currently closed.' });
-    }
-    return next();
-  } catch (error) { return next(error); }
 }
 
 function deny(req, res, reason) {
