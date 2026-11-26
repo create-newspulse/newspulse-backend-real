@@ -1,5 +1,5 @@
 const express = require('express');
-const { requireAdminAuth } = require('../../../middleware/adminAuth');
+const { requireAdminAuth, requireFounderOnly } = require('../../../middleware/adminAuth');
 
 const router = express.Router();
 
@@ -15,7 +15,7 @@ router.get('/settings/community-reporter', requireAdminAuth, (req, res) => {
 });
 
 // POST: update setting (admin protected)
-router.post('/settings/community-reporter', requireAdminAuth, (req, res) => {
+router.post('/settings/community-reporter', requireFounderOnly, (req, res) => {
   const { myCommunityStoriesEnabled: next } = req.body || {};
   myCommunityStoriesEnabled = !!next;
   return res.json({

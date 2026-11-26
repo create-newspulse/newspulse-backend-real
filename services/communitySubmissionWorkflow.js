@@ -51,6 +51,19 @@ const WORKFLOW_STATUSES = [
   'PUBLISHED',
 ];
 
+// Read-side aliases only: a historical publish label is not an approval decision,
+// and removal or archival is not a rejection.
+const COMMUNITY_REVIEW_LABELS = Object.freeze({
+  approved: Object.freeze(['approve', 'approved', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app']),
+  rejected: Object.freeze(['reject', 'rejected', 'denied']),
+  pending: Object.freeze(['submit', 'submitted', 'new', 'pending', 'under_review', 'underreview', 'review', 'ai_reviewed',
+    'pending_founder', 'pending_founder_review', 'pendingfounder', 'pendingfounderreview', 'needs_revision', 'revision_requested']),
+});
+
+function communityReviewQueryLabels(bucket) {
+  return COMMUNITY_REVIEW_LABELS[bucket].flatMap(value => [value, value.toUpperCase()]);
+}
+
 function normalizeToken(value) {
   return String(value || '')
     .trim()
@@ -470,6 +483,8 @@ function deriveArticleTagsFromSubmission(submission) {
 
 module.exports = {
   COMMUNITY_REPORTER_CATEGORIES,
+  COMMUNITY_REVIEW_LABELS,
+  communityReviewQueryLabels,
   WORKFLOW_STATUSES,
   YOUTH_PULSE_DESK,
   YOUTH_PULSE_TRACK_DEFINITIONS,

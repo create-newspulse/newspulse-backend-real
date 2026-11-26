@@ -19,6 +19,9 @@ const SystemSettings = require('../models/SystemSettings');
 const ReporterContact = require('../models/ReporterContact');
 const ReporterSession = require('../models/ReporterSession');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const News = require('../models/News');
+const Article = require('../models/Article');
+const YouthPulseSubmission = require('../models/YouthPulseSubmission');
 const OtpToken = require('../models/OtpToken');
 const reporterPortalRouter = require('../routes/reporterPortal');
 
@@ -31,6 +34,8 @@ let reporterDoc;
 let reporterSessionStore;
 let otpStore;
 let submissionStore;
+let newsStore;
+let copyStore;
 let submissionSeq;
 
 function makeLeanResult(value) {
@@ -76,9 +81,11 @@ function buildReporterSessionDoc(data) {
 function buildSubmissionDoc(data) {
   return {
     ...clone(data),
+    increment() { this.__v = (this.__v || 0) + 1; },
     save: async function save() {
       const next = clone(this);
       delete next.save;
+      delete next.$where;
       const index = submissionStore.findIndex((item) => String(item._id) === String(next._id));
       if (index >= 0) {
         submissionStore[index] = next;
@@ -96,8 +103,15 @@ function matchesFilter(doc, filter) {
   if (!filter) return true;
 
   return Object.entries(filter).every(([key, expected]) => {
+    if (key === '$expr') {
+      assert.deepStrictEqual(expected, { $gt: ['$expiresAt', '$$NOW'] });
+      return new Date(doc.expiresAt).getTime() > Date.now();
+    }
     if (key === '$or') {
       return Array.isArray(expected) && expected.some((entry) => matchesFilter(doc, entry));
+    }
+    if (key === '$and') {
+      return Array.isArray(expected) && expected.every((entry) => matchesFilter(doc, entry));
     }
 
     const actual = getPathValue(doc, key);
@@ -126,7 +140,8 @@ function matchesFilter(doc, filter) {
         return actual !== undefined && new Date(actual).getTime() > new Date(expected.$gt).getTime();
       }
       if (Object.prototype.hasOwnProperty.call(expected, '$in')) {
-        return Array.isArray(expected.$in) && expected.$in.some((value) => String(actual || '') === String(value || ''));
+        return Array.isArray(expected.$in) && expected.$in.some((value) =>
+          value instanceof RegExp ? value.test(String(actual || '')) : String(actual || '') === String(value || ''));
       }
     }
 
@@ -219,8 +234,13 @@ ReporterContact.findById = async (id) => {
   return buildReporterDoc(reporterDoc);
 };
 
-ReporterContact.findOneAndUpdate = async (filter, update) => {
+ReporterContact.find = (filter) => ({
+  limit: async () => reporterDoc && matchesFilter(reporterDoc, filter) ? [buildReporterDoc(reporterDoc)] : [],
+});
+
+ReporterContact.findOneAndUpdate = async (filter, update, options = {}) => {
   if (!reporterDoc) {
+    if (!options.upsert) return null;
     const email = normalizeEmail(
       (filter && filter.email)
       || (update && update.$setOnInsert && update.$setOnInsert.email)
@@ -240,19 +260,16 @@ ReporterContact.findOneAndUpdate = async (filter, update) => {
       lastPortalLoginAt: null,
     };
   }
-  if (filter && filter._id && String(filter._id) !== String(reporterDoc._id)) return null;
-  if (update && update.$setOnInsert) {
-    reporterDoc = { ...clone(update.$setOnInsert), ...reporterDoc };
-  }
-  if (update && update.$set) {
-    reporterDoc = { ...reporterDoc, ...clone(update.$set) };
-  }
+  if (!matchesFilter(reporterDoc, filter)) return null;
+  Object.assign(reporterDoc, clone(update.$set || {}));
+  for (const [key, delta] of Object.entries(update.$inc || {})) reporterDoc[key] = (reporterDoc[key] || 0) + delta;
+  for (const key of Object.keys(update.$unset || {})) delete reporterDoc[key];
   return buildReporterDoc(reporterDoc);
 };
 
 ReporterSession.create = async (payload) => {
   const doc = {
-    _id: `reporter-session-${reporterSessionStore.length + 1}`,
+    _id: new mongoose.Types.ObjectId().toString(),
     createdAt: new Date(),
     updatedAt: new Date(),
     revokedAt: null,
@@ -267,6 +284,13 @@ ReporterSession.findOne = async (filter) => {
   return match ? buildReporterSessionDoc(match) : null;
 };
 
+ReporterSession.findOneAndUpdate = async (filter, update) => {
+  const row = reporterSessionStore.find(item => matchesFilter(item, filter));
+  if (!row) return null;
+  if (update.$max?.lastSeenAt > new Date(row.lastSeenAt)) row.lastSeenAt = update.$max.lastSeenAt;
+  return buildReporterSessionDoc(row);
+};
+
 ReporterSession.updateMany = async (filter, update) => {
   let modifiedCount = 0;
   reporterSessionStore = reporterSessionStore.map((item) => {
@@ -277,88 +301,30 @@ ReporterSession.updateMany = async (filter, update) => {
   return { acknowledged: true, modifiedCount };
 };
 
-OtpToken.updateMany = async (filter, update) => {
-  otpStore = otpStore.map((item) => {
-    if (normalizeEmail(item.email) !== normalizeEmail(filter.email)) return item;
-    if (item.purpose !== filter.purpose) return item;
-    if (filter.used !== undefined && item.used !== filter.used) return item;
-    return { ...item, ...(update && update.$set ? clone(update.$set) : {}) };
-  });
-  return { acknowledged: true };
+OtpToken.updateOne = async (filter, update) => {
+  const row = otpStore.find(item => matchesFilter(item, filter));
+  if (row) Object.assign(row, clone(update.$set));
+  return { acknowledged: true, matchedCount: row ? 1 : 0 };
 };
 
 OtpToken.create = async (payload) => {
-  const doc = {
-    _id: String(otpStore.length + 1),
-    createdAt: new Date(),
-    ...clone(payload),
-    save: async function save() {
-      const next = clone(this);
-      delete next.save;
-      const index = otpStore.findIndex((item) => String(item._id) === String(next._id));
-      if (index >= 0) otpStore[index] = next;
-      return this;
-    },
-  };
-  otpStore.push(clone({ ...doc, save: undefined }));
-  return doc;
+  const row = { _id: new mongoose.Types.ObjectId().toString(), ...clone(payload) };
+  otpStore.push(row);
+  return clone(row);
 };
 
-OtpToken.findOne = (filter) => {
-  const matches = otpStore.filter((item) => matchesFilter(item, filter));
-  return {
-    sort: async () => {
-      const latest = matches.sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] || null;
-      if (!latest) return null;
-      return {
-        ...clone(latest),
-        save: async function save() {
-          const next = clone(this);
-          delete next.save;
-          const index = otpStore.findIndex((item) => String(item._id) === String(next._id));
-          if (index >= 0) otpStore[index] = next;
-          return this;
-        },
-      };
-    },
-  };
+OtpToken.findOne = async filter => clone(otpStore.find(item => matchesFilter(item, filter)) || null);
+OtpToken.findOneAndUpdate = async (filter, update, options) => {
+  const row = otpStore.find(item => matchesFilter(item, filter));
+  const previous = clone(row || null);
+  if (!row && !options.upsert) return null;
+  const current = row || { _id: filter._id };
+  Object.assign(current, clone(update.$set));
+  if (!row) otpStore.push(current);
+  return options.new ? clone(current) : previous;
 };
 
-OtpToken.find = (filter) => {
-  const matches = otpStore.filter((item) => matchesFilter(item, filter));
-  return {
-    sort(sortSpec) {
-      const [[field, direction]] = Object.entries(sortSpec || { createdAt: -1 });
-      matches.sort((left, right) => {
-        const leftVal = left && left[field] ? new Date(left[field]).getTime() : 0;
-        const rightVal = right && right[field] ? new Date(right[field]).getTime() : 0;
-        return direction < 0 ? rightVal - leftVal : leftVal - rightVal;
-      });
-      return this;
-    },
-    limit(amount) {
-      this._limit = amount;
-      return this;
-    },
-    then(resolve, reject) {
-      try {
-        const slice = matches.slice(0, this._limit == null ? matches.length : this._limit).map((item) => ({
-          ...clone(item),
-          save: async function save() {
-            const next = clone(this);
-            delete next.save;
-            const index = otpStore.findIndex((entry) => String(entry._id) === String(next._id));
-            if (index >= 0) otpStore[index] = next;
-            return this;
-          },
-        }));
-        return Promise.resolve(slice).then(resolve, reject);
-      } catch (error) {
-        return Promise.reject(error).then(resolve, reject);
-      }
-    },
-  };
-};
+OtpToken.find = filter => makeQuery(otpStore.filter(item => matchesFilter(item, filter)));
 
 CommunitySubmission.find = (filter) => {
   const matches = submissionStore.filter((item) => matchesFilter(item, filter));
@@ -369,6 +335,11 @@ CommunitySubmission.findOne = (filter) => {
   const match = submissionStore.find((item) => matchesFilter(item, filter)) || null;
   return makeQuery(match);
 };
+
+for (const [model, rows] of [[News, () => newsStore], [Article, () => copyStore],
+  [CommunitySubmission, () => submissionStore], [YouthPulseSubmission, () => []]]) {
+  model.collection.find = filter => ({ toArray: async () => rows().filter(row => matchesFilter(row, filter)) });
+}
 
 CommunitySubmission.updateMany = async (filter, update) => {
   submissionStore = submissionStore.map((item) => {
@@ -458,11 +429,15 @@ test.beforeEach(() => {
     lastPortalLoginAt: null,
   };
   reporterSessionStore = [];
+  newsStore = [];
+  copyStore = [];
   otpStore = [];
   submissionSeq = 10;
   submissionStore = [
     {
       _id: '507f1f77bcf86cd799439011',
+      submittedByAccountId: reporterDoc._id,
+      reporterAccountId: reporterDoc._id,
       reporterId: reporterDoc._id,
       reporterEmail: 'reporter@example.com',
       reporterEmailNorm: 'reporter@example.com',
@@ -479,6 +454,8 @@ test.beforeEach(() => {
     },
     {
       _id: '507f1f77bcf86cd799439012',
+      submittedByAccountId: reporterDoc._id,
+      reporterAccountId: reporterDoc._id,
       reporterId: reporterDoc._id,
       reporterEmail: 'reporter@example.com',
       reporterEmailNorm: 'reporter@example.com',
@@ -495,6 +472,8 @@ test.beforeEach(() => {
     },
     {
       _id: '507f1f77bcf86cd799439013',
+      submittedByAccountId: '507f191e810c19729de860bb',
+      reporterAccountId: '507f191e810c19729de860bb',
       reporterId: '507f191e810c19729de860bb',
       reporterEmail: 'other@example.com',
       reporterEmailNorm: 'other@example.com',
@@ -536,7 +515,8 @@ test('reporter portal OTP login, session, and own submissions are scoped to repo
   assert.strictEqual(Object.prototype.hasOwnProperty.call(reporterSessionStore[0], 'token'), false);
   assert.deepStrictEqual(verifyRes.body.summary, {
     totalSubmissions: 2,
-    pending: 1,
+    received: 1,
+    pending: 0,
     approved: 1,
     rejected: 0,
     published: 0,
@@ -566,7 +546,8 @@ test('reporter portal OTP login, session, and own submissions are scoped to repo
   assert.strictEqual(dashboardRes.statusCode, 200);
   assert.deepStrictEqual(dashboardRes.body.summary, {
     totalSubmissions: 2,
-    pending: 1,
+    received: 1,
+    pending: 0,
     approved: 1,
     rejected: 0,
     published: 0,
@@ -756,7 +737,8 @@ test('reporter auth compatibility routes map to the secure reporter portal flow'
   assert.strictEqual(compatDashboardRes.statusCode, 200);
   assert.deepStrictEqual(compatDashboardRes.body.summary, {
     totalSubmissions: 2,
-    pending: 1,
+    received: 1,
+    pending: 0,
     approved: 1,
     rejected: 0,
     published: 0,
@@ -829,6 +811,7 @@ test('reporter portal can create and edit only allowed submissions on shared Com
   const createRes = await request(app)
     .post('/api/reporter-portal/submissions')
     .set('Authorization', `Bearer ${token}`)
+    .set('Idempotency-Key', require('node:crypto').randomUUID())
     .send({
       action: 'draft',
       headline: 'Portal Draft',
@@ -853,6 +836,7 @@ test('reporter portal can create and edit only allowed submissions on shared Com
     .set('Authorization', `Bearer ${token}`)
     .send({
       action: 'submit',
+      generalEthicsAccepted: true,
       headline: 'Portal Draft Final',
       story: 'Ready for review',
     });
@@ -1196,10 +1180,10 @@ test('reporter OTP verify succeeds even when a legacy reporter document save wou
   assert.strictEqual(otpRes.statusCode, 200);
   assert.ok(otpRes.body.devCode);
 
-  const originalFindOne = ReporterContact.findOne;
+  const originalFindById = ReporterContact.findById;
   try {
-    ReporterContact.findOne = async (filter) => {
-      const doc = await originalFindOne(filter);
+    ReporterContact.findById = async (id) => {
+      const doc = await originalFindById(id);
       if (!doc) return null;
       doc.save = async () => {
         throw new Error('legacy validation failure');
@@ -1216,7 +1200,7 @@ test('reporter OTP verify succeeds even when a legacy reporter document save wou
     assert.strictEqual(reporterDoc.email, 'legacysave@example.com');
     assert.ok(reporterDoc.lastPortalLoginAt);
   } finally {
-    ReporterContact.findOne = originalFindOne;
+    ReporterContact.findById = originalFindById;
   }
 });
 
@@ -1260,7 +1244,8 @@ test('reporter-auth compat session returns pending challenge state during the OT
   assert.strictEqual(sessionRes.statusCode, 200);
   assert.strictEqual(sessionRes.body.ok, true);
   assert.strictEqual(sessionRes.body.authenticated, false);
-  assert.strictEqual(sessionRes.body.challenge.email, 'compat.pending@example.com');
+  assert.strictEqual(sessionRes.body.challenge.email, undefined);
+  assert.strictEqual(sessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(sessionRes.body.challenge.status, 'pending');
 });
 
@@ -1281,7 +1266,7 @@ test('reporter-auth compat challenge-session returns pending challenge state dur
   assert.strictEqual(challengeSessionRes.statusCode, 200);
   assert.strictEqual(challengeSessionRes.body.ok, true);
   assert.strictEqual(challengeSessionRes.body.authenticated, false);
-  assert.strictEqual(challengeSessionRes.body.challenge.email, 'compat.challenge@example.com');
+  assert.strictEqual(challengeSessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(challengeSessionRes.body.challenge.status, 'pending');
 });
 
@@ -1370,7 +1355,7 @@ test('reporter-auth compat challenge and verify flow works with only the persist
 
   assert.strictEqual(challengeSessionRes.statusCode, 200);
   assert.strictEqual(challengeSessionRes.body.ok, true);
-  assert.strictEqual(challengeSessionRes.body.challenge.email, 'compat.cookieonly@example.com');
+  assert.strictEqual(challengeSessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(challengeSessionRes.body.challenge.status, 'pending');
 
   const verifyRes = await request(app)
@@ -1399,7 +1384,7 @@ test('reporter-auth compat challenge-session restores pending state from DB when
 
   assert.strictEqual(challengeSessionRes.statusCode, 200);
   assert.strictEqual(challengeSessionRes.body.ok, true);
-  assert.strictEqual(challengeSessionRes.body.challenge.email, 'compat.dbfallback.challenge@example.com');
+  assert.strictEqual(challengeSessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(challengeSessionRes.body.challenge.status, 'pending');
   assert.ok(Array.isArray(challengeSessionRes.headers['set-cookie']));
   assert.ok(challengeSessionRes.headers['set-cookie'].some((value) => value.includes('reporter_portal_login_challenge=')));
@@ -1422,7 +1407,7 @@ test('reporter-auth compat session restores pending state from DB when cookie st
   assert.strictEqual(sessionRes.statusCode, 200);
   assert.strictEqual(sessionRes.body.ok, true);
   assert.strictEqual(sessionRes.body.authenticated, false);
-  assert.strictEqual(sessionRes.body.challenge.email, 'compat.dbfallback.session@example.com');
+  assert.strictEqual(sessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(sessionRes.body.challenge.status, 'pending');
   assert.ok(Array.isArray(sessionRes.headers['set-cookie']));
   assert.ok(sessionRes.headers['set-cookie'].some((value) => value.includes('reporter_portal_login_challenge=')));
@@ -1476,7 +1461,7 @@ test('reporter-auth compat request-code sets secure shared-domain cookies on new
   assert.strictEqual(sessionRes.statusCode, 200);
   assert.strictEqual(sessionRes.body.authenticated, false);
   assert.strictEqual(sessionRes.body.challenge.status, 'pending');
-  assert.strictEqual(sessionRes.body.challenge.email, 'compat.prod@example.com');
+  assert.strictEqual(sessionRes.body.challenge.emailMasked, 'co***@example.com');
 
   const challengeSessionRes = await request(app)
     .get('/api/reporter-auth/challenge-session')
@@ -1486,7 +1471,7 @@ test('reporter-auth compat request-code sets secure shared-domain cookies on new
     .set('x-forwarded-proto', 'https');
 
   assert.strictEqual(challengeSessionRes.statusCode, 200);
-  assert.strictEqual(challengeSessionRes.body.challenge.email, 'compat.prod@example.com');
+  assert.strictEqual(challengeSessionRes.body.challenge.emailMasked, 'co***@example.com');
   assert.strictEqual(challengeSessionRes.body.challenge.status, 'pending');
 });
 
@@ -1540,7 +1525,7 @@ test('reporter-auth compat request-code keeps cookies host-only on non-newspulse
   assert.strictEqual(sessionRes.statusCode, 200);
   assert.strictEqual(sessionRes.body.authenticated, false);
   assert.strictEqual(sessionRes.body.challenge.status, 'pending');
-  assert.strictEqual(sessionRes.body.challenge.email, 'compat.render@example.com');
+  assert.strictEqual(sessionRes.body.challenge.emailMasked, 'co***@example.com');
 });
 
 test('reporter portal email change requires re-login after verification', async () => {
@@ -1674,7 +1659,7 @@ test('reporter portal submissions returns 200 with empty items for verified repo
   assert.strictEqual(submissionsRes.body.meta.total, 0);
 });
 
-test('reporter portal submissions remain safe when reporter profile is missing after verification', async () => {
+test('reporter portal requires a persisted account even after verification', async () => {
   const otpRes = await request(app)
     .post('/api/reporter-portal/auth/request-login-otp')
     .send({ email: 'reporter@example.com' });
@@ -1689,9 +1674,9 @@ test('reporter portal submissions remain safe when reporter profile is missing a
     .get('/api/reporter-portal/submissions')
     .set('Authorization', `Bearer ${verifyRes.body.token}`);
 
-  assert.strictEqual(submissionsRes.statusCode, 200);
-  assert.strictEqual(submissionsRes.body.total, 2);
-  assert.strictEqual(submissionsRes.body.items.length, 2);
+  assert.strictEqual(submissionsRes.statusCode, 401);
+  assert.strictEqual(submissionsRes.body.code, 'REPORTER_SESSION_MISSING');
+  assert.strictEqual(submissionsRes.body.items, undefined);
 });
 
 test('reporter portal request-code returns stable unavailable code when transporter is not configured', async () => {
@@ -1964,10 +1949,13 @@ test('reporter session endpoint returns stable missing-session code when auth is
   assert.strictEqual(res.body.code, 'SESSION_EXPIRED');
 });
 
-test('reporter portal counts linked articles as published outcomes and exposes them in published filters', async () => {
-  submissionStore[1].status = 'APPROVED';
-  submissionStore[1].linkedArticleId = '507f1f77bcf86cd7994390aa';
-  submissionStore[1].articleId = '507f1f77bcf86cd7994390aa';
+test('reporter reads separate approval, CMS handoff, and verified publication without exposing editorial IDs', async () => {
+  const owner = submissionStore[1];
+  const sourceId = '507f1f77bcf86cd7994390aa';
+  Object.assign(owner, { linkedArticleId: sourceId, articleId: sourceId, publishedAt: new Date(), editorialNotes: 'staff-only' });
+  const source = { _id: sourceId, sourceArticleId: sourceId, communityReportId: owner._id, translationKey: 'report',
+    language: 'en', originalLang: 'en', status: 'draft', source: 'community', slug: 'private-cms-slug' };
+  newsStore.push(source);
 
   const otpRes = await request(app)
     .post('/api/reporter-portal/auth/request-login-otp')
@@ -1977,26 +1965,68 @@ test('reporter portal counts linked articles as published outcomes and exposes t
     .post('/api/reporter-portal/auth/verify-login-otp')
     .send({ email: 'reporter@example.com', otp: otpRes.body.devCode });
 
-  const dashboardRes = await request(app)
-    .get('/api/reporter-portal/dashboard/summary')
-    .set('Authorization', `Bearer ${verifyRes.body.token}`);
+  assert.strictEqual(verifyRes.statusCode, 200);
+  const get = url => request(app).get(url).set('Authorization', `Bearer ${verifyRes.body.token}`);
+  const dashboardRes = await get('/api/reporter-portal/dashboard/summary');
 
   assert.strictEqual(dashboardRes.statusCode, 200);
   assert.deepStrictEqual(dashboardRes.body.summary, {
     totalSubmissions: 2,
-    pending: 1,
-    approved: 0,
+    received: 1,
+    pending: 0,
+    approved: 1,
     rejected: 0,
-    published: 1,
+    published: 0,
   });
 
-  const publishedRes = await request(app)
-    .get('/api/reporter-portal/submissions?status=published')
-    .set('Authorization', `Bearer ${verifyRes.body.token}`);
-
+  const publishedRes = await get('/api/reporter-portal/submissions?status=published');
   assert.strictEqual(publishedRes.statusCode, 200);
-  assert.strictEqual(publishedRes.body.total, 1);
-  assert.strictEqual(publishedRes.body.items[0].portalStatus, 'PUBLISHED');
+  assert.strictEqual(publishedRes.body.total, 0);
+  for (const url of ['/api/reporter-portal/submissions?status=approved&publicationStatus=draft',
+    '/api/reporter-auth/submissions?status=approved&publicationStatus=draft',
+    '/api/community-reporter/my-stories?publicationStatus=draft', '/api/community-reporter/reporter-stories?publicationStatus=draft',
+    `/api/reporter-portal/submissions/${owner._id}`, `/api/reporter-auth/submissions/${owner._id}`]) {
+    const res = await get(url);
+    assert.strictEqual(res.statusCode, 200, url);
+    const dto = res.body.item || (res.body.items || res.body.stories)[0];
+    assert.strictEqual(dto.id, owner._id);
+    assert.strictEqual(dto.reviewStatus, 'APPROVED');
+    assert.strictEqual(dto.portalStatus, 'APPROVED');
+    assert.strictEqual(dto.publicationStatus, 'draft');
+    assert.strictEqual(dto.isPublished, false);
+    assert.strictEqual(dto.publicUrl, null);
+    assert.deepStrictEqual(dto.editions, []);
+    assert.doesNotMatch(JSON.stringify(res.body), /articleId|private-cms-slug|editorialNotes|staff-only|507f1f77bcf86cd7994390aa/i);
+  }
+
+  source.status = 'published';
+  assert.strictEqual((await get('/api/reporter-auth/submissions?status=published')).body.total, 0); // CMS alone
+  copyStore.push({ _id: '507f1f77bcf86cd7994390bb', sourceNewsId: sourceId, sourceArticleId: sourceId,
+    language: 'en', translationKey: 'report', status: 'published' });
+  const publicList = await get('/api/reporter-auth/submissions?status=approved&publicationStatus=published');
+  assert.strictEqual(publicList.body.total, 1);
+  assert.strictEqual(publicList.body.items[0].portalStatus, 'PUBLISHED');
+  assert.strictEqual(publicList.body.items[0].reviewStatus, 'APPROVED');
+  assert.strictEqual(publicList.body.items[0].publicUrl, `/api/public/news/${sourceId}?lang=en`);
+  for (const internal of ['publicArticleId', 'publicSlug', 'publicSlugs', 'publishedAt', 'articleId', 'linkedArticleId']) {
+    assert.strictEqual(Object.hasOwn(publicList.body.items[0], internal), false);
+  }
+  const stats = await get('/api/reporter-portal/submissions/stats');
+  assert.strictEqual(stats.body.summary.approved, 1);
+  assert.strictEqual(stats.body.summary.published, 1);
+  assert.strictEqual(stats.body.publicationBreakdown.published, 1);
+  source.status = 'deleted';
+  assert.strictEqual((await get('/api/reporter-portal/submissions?status=published')).body.total, 0);
+
+  // Legacy handoff markers still lock a reporter's edit even when they are not publication proof.
+  owner.status = 'NEEDS_REVISION';
+  newsStore.length = 0;
+  const hidden = await get(`/api/reporter-portal/submissions/${owner._id}`);
+  assert.strictEqual(hidden.body.item.publicationStatus, 'unverified');
+  assert.strictEqual(hidden.body.item.canEdit, false);
+  assert.strictEqual((await request(app).patch(`/api/reporter-portal/submissions/${owner._id}`)
+    .set('Authorization', `Bearer ${verifyRes.body.token}`).send({ headline: 'Not editable' })).statusCode, 409);
+  assert.strictEqual(owner.headline, 'Approved Story');
 });
 
 test('reporter portal ownership lookup ignores email-only records and uses account ids', async () => {
@@ -2018,6 +2048,7 @@ test('reporter portal ownership lookup ignores email-only records and uses accou
   });
   submissionStore.push({
     _id: '507f1f77bcf86cd799439098',
+    submittedByAccountId: reporterDoc._id,
     reporterAccountId: reporterDoc._id,
     reporterId: '507f191e810c19729de860ff',
     reporterEmail: 'other-email@example.com',

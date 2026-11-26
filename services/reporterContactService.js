@@ -1,6 +1,7 @@
 const ReporterContact = require('../models/ReporterContact');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { normalizeEmail } = require('../lib/normalizeEmail');
+const { communityReviewQueryLabels } = require('./communitySubmissionWorkflow');
 
 const AREA_TYPE_MAP = {
   metro: 'METRO',
@@ -42,7 +43,7 @@ function _shouldLogReporterContactPipeline() {
 function _logReporterContactPipeline(payload) {
   if (!_shouldLogReporterContactPipeline()) return;
   try {
-    console.log('[reporter-contact-pipeline]', payload);
+    console.log('[reporter-contact-pipeline]', { stage: payload.stage });
   } catch (_) {}
 }
 
@@ -64,24 +65,6 @@ function _normalizeText(value) {
   if (value === null) return null;
   const text = String(value).trim();
   return text || null;
-}
-
-function _normalizeBoolean(value) {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  if (typeof value === 'boolean') return value;
-  const token = String(value).trim().toLowerCase();
-  if (!token) return null;
-  if (['1', 'true', 'yes', 'enabled', 'active', 'authenticated', 'allowed'].includes(token)) return true;
-  if (['0', 'false', 'no', 'disabled', 'blocked', 'inactive', 'unauthenticated'].includes(token)) return false;
-  return undefined;
-}
-
-function _normalizeNumber(value) {
-  if (value === undefined) return undefined;
-  if (value === null || value === '') return null;
-  const normalized = Number(value);
-  return Number.isFinite(normalized) ? normalized : undefined;
 }
 
 function _normalizeAreaType(value) {
@@ -258,17 +241,6 @@ function _extractSubmissionReporterSnapshot(submission) {
       'reporter.organisation',
     ])
   );
-  const portalAccessEnabled = _normalizeBoolean(
-    _extractSubmissionField(submission, [
-      'portalAccessEnabled',
-      'portalAuthStatus',
-      'reporter.portalAccessEnabled',
-      'reporter.portalAuthStatus',
-    ])
-  );
-  const portalAuthVersion = _normalizeNumber(
-    _extractSubmissionField(submission, ['portalAuthVersion', 'reporter.portalAuthVersion'])
-  );
 
   return {
     name:
@@ -297,8 +269,6 @@ function _extractSubmissionReporterSnapshot(submission) {
       _extractSubmissionField(submission, ['beat', 'primaryBeat', 'reporter.beat', 'reporter.primaryBeat'])
     ),
     organisationName: organisationName || undefined,
-    portalAccessEnabled,
-    portalAuthVersion,
   };
 }
 
@@ -332,26 +302,9 @@ async function upsertReporterContactFromSubmission(submission) {
 
   // Compute story stats for this reporter (counts + latest headline).
   const match = _buildSubmissionEmailMatch(emailNorm);
-  const approvedStatuses = [
-    'APPROVED', 'approved',
-    // treat published as approved for approvedStories
-    'PUBLISHED', 'published', 'PUBLISH', 'publish',
-  ];
-  const publishedStatuses = ['PUBLISHED', 'published', 'PUBLISH', 'publish'];
-  const pendingStatuses = [
-    'NEW', 'new',
-    'PENDING', 'pending',
-    'UNDER_REVIEW', 'under_review', 'UNDERREVIEW', 'underreview',
-    'PENDING_FOUNDER', 'pending_founder', 'PENDINGFOUNDER', 'pendingfounder',
-    'AI_REVIEWED', 'ai_reviewed',
-  ];
-  const rejectedStatuses = [
-    'REJECTED', 'rejected',
-    'TRASH', 'trash',
-    'DISCARDED', 'discarded',
-    'ARCHIVED', 'archived',
-    'DELETED', 'deleted',
-  ];
+  const approvedStatuses = communityReviewQueryLabels('approved');
+  const pendingStatuses = communityReviewQueryLabels('pending');
+  const rejectedStatuses = communityReviewQueryLabels('rejected');
   const withdrawnStatuses = ['WITHDRAWN', 'withdrawn'];
 
   const [stories, approved, pending, rejected, withdrawn, published, latest] = await Promise.all([
@@ -372,10 +325,7 @@ async function upsertReporterContactFromSubmission(submission) {
       ...match,
       status: { $in: withdrawnStatuses },
     }),
-    CommunitySubmission.countDocuments({
-      ...match,
-      status: { $in: publishedStatuses },
-    }),
+    require('./communityPublicationCounts').countPublishedSubmissions(CommunitySubmission, match),
     CommunitySubmission.findOne(match).sort({ createdAt: -1 }).lean(),
   ]);
 
@@ -396,8 +346,6 @@ async function upsertReporterContactFromSubmission(submission) {
     coverageScope: snapshot.coverageScope,
     beat: snapshot.beat,
     organisationName: snapshot.organisationName,
-    portalAccessEnabled: snapshot.portalAccessEnabled,
-    portalAuthVersion: snapshot.portalAuthVersion,
     reporterType: submission?.sourceType === 'journalist' ? 'journalist' : 'community',
     stats: {
       totalStories: Number(stories || 0),
@@ -452,8 +400,6 @@ async function upsertReporterContact(payload) {
     verificationLevel,
     reporterType,
     organisationName,
-    portalAccessEnabled,
-    portalAuthVersion,
     // Optional: stats (when calling from backfills)
     stats,
   } = payload || {};
@@ -483,8 +429,6 @@ async function upsertReporterContact(payload) {
     incomingCoverageScope: _normalizeCoverageScope(coverageScope),
     incomingBeat: _normalizeText(beat),
     incomingOrganisation: _normalizeText(organisationName),
-    incomingPortalAccessEnabled: portalAccessEnabled,
-    incomingPortalAuthVersion: portalAuthVersion,
     storedPhone: _normalizePhoneValue(existing?.phoneFull || existing?.phoneNumber || null),
     storedWhatsapp: _normalizePhoneValue(existing?.whatsappNumber || null),
     storedCity: _normalizeText(existing?.cityTownVillage || null),
@@ -503,6 +447,8 @@ async function upsertReporterContact(payload) {
   const $set = {};
   const $setOnInsert = {
     email: emailNorm,
+    emailLower: emailNorm,
+    reporterKey: emailNorm,
     reporterType: reporterType === 'journalist' ? 'journalist' : 'community',
     status: 'active',
     directoryStatus: 'active',
@@ -511,10 +457,6 @@ async function upsertReporterContact(payload) {
     $setOnInsert.verificationLevel = reporterType === 'journalist' ? 'pending' : 'community_default';
   }
   if (!trimmedName) $setOnInsert.fullName = 'Unknown';
-
-  // Always keep emailLower present
-  $set.emailLower = emailNorm;
-  $set.reporterKey = emailNorm;
 
   if (trimmedName) $set.fullName = trimmedName;
   const normalizedPhone = _normalizePhoneValue(phone);
@@ -534,12 +476,6 @@ async function upsertReporterContact(payload) {
   _setSourceField($set, existing, 'notes', _normalizeText(notes), 'notes');
   if (!_isManualOverrideEnabled(existing, 'verificationLevel') && normalizedVerificationLevel) {
     $set.verificationLevel = normalizedVerificationLevel;
-  }
-  if (portalAccessEnabled !== undefined && portalAccessEnabled !== null) {
-    $set.portalAccessEnabled = !!portalAccessEnabled;
-  }
-  if (portalAuthVersion !== undefined && portalAuthVersion !== null) {
-    $set.portalAuthVersion = portalAuthVersion;
   }
 
   if (stats && typeof stats === 'object') {
@@ -624,8 +560,6 @@ async function upsertReporterContactFromPayload(payload) {
     organizationName,
     organization,
     organisation,
-    portalAccessEnabled,
-    portalAuthVersion,
     stats,
   } = payload || {};
 
@@ -649,58 +583,49 @@ async function upsertReporterContactFromPayload(payload) {
     verificationLevel,
     reporterType,
     organisationName: normalizedOrganisationName,
-    portalAccessEnabled,
-    portalAuthVersion,
     ...(stats ? { stats } : {}),
   });
 
 
-  // Journalist-specific extras (only apply if present)
-  applyIfPresent(contact, 'organisationName', normalizedOrganisationName);
-  applyIfPresent(contact, 'organisationType', organisationType);
-  applyIfPresent(contact, 'positionTitle', positionTitle);
-  applyIfPresent(contact, 'coverageScope', _normalizeCoverageScope(coverageScope));
-  applyIfPresent(contact, 'areaType', _normalizeAreaType(areaType));
-  if (_normalizeBoolean(portalAccessEnabled) !== undefined) {
-    contact.portalAccessEnabled = _normalizeBoolean(portalAccessEnabled);
-  }
-  if (_normalizeNumber(portalAuthVersion) !== undefined) {
-    contact.portalAuthVersion = _normalizeNumber(portalAuthVersion);
-  }
+  // Never save a hydrated account snapshot from a submission sync.
+  const extras = {};
+  applyIfPresent(extras, 'organisationName', normalizedOrganisationName);
+  applyIfPresent(extras, 'organisationType', organisationType);
+  applyIfPresent(extras, 'positionTitle', positionTitle);
+  applyIfPresent(extras, 'coverageScope', _normalizeCoverageScope(coverageScope));
+  applyIfPresent(extras, 'areaType', _normalizeAreaType(areaType));
   if (_normalizePhoneValue(phone) && !contact.phoneNumber) {
-    contact.phoneNumber = _normalizePhoneValue(phone);
+    extras.phoneNumber = _normalizePhoneValue(phone);
   }
   if (Array.isArray(beatsProfessional) && beatsProfessional.length) {
-    contact.beatsProfessional = beatsProfessional;
+    extras.beatsProfessional = beatsProfessional;
   }
   if (typeof yearsExperience === 'number') {
-    contact.yearsExperience = yearsExperience;
+    extras.yearsExperience = yearsExperience;
   }
   if (Array.isArray(languages) && languages.length) {
-    contact.languages = languages;
+    extras.languages = languages;
   }
   if (Array.isArray(interests) && interests.length) {
-    contact.interests = interests;
+    extras.interests = interests;
   }
-  applyIfPresent(contact, 'heardAbout', heardAbout);
-  applyIfPresent(contact, 'websiteOrPortfolio', websiteOrPortfolio);
+  applyIfPresent(extras, 'heardAbout', heardAbout);
+  applyIfPresent(extras, 'websiteOrPortfolio', websiteOrPortfolio);
   if (socialLinks && typeof socialLinks === 'object') {
-    contact.socialLinks = contact.socialLinks || {};
-    applyIfPresent(contact.socialLinks, 'linkedin', socialLinks.linkedin);
-    applyIfPresent(contact.socialLinks, 'twitter', socialLinks.twitter);
+    applyIfPresent(extras, 'socialLinks.linkedin', socialLinks.linkedin);
+    applyIfPresent(extras, 'socialLinks.twitter', socialLinks.twitter);
   }
 
   if (journalistCharterAccepted === true && contact.journalistCharterAccepted !== true) {
-    contact.journalistCharterAccepted = true;
-    contact.charterAcceptedAt = new Date();
+    extras.journalistCharterAccepted = true;
+    extras.charterAcceptedAt = new Date();
   }
 
-  // In NODE_ENV=test, unit tests may stub findOneAndUpdate to return a plain object.
-  // Only call .save() when it's a real Mongoose document.
-  if (contact && typeof contact.save === 'function') {
-    await contact.save();
-  }
-  return { contact, contactId };
+  if (!Object.keys(extras).length) return { contact, contactId };
+  const updated = await ReporterContact.findOneAndUpdate({ _id: contactId, email: _normalizeEmail(email) },
+    { $set: extras }, { new: true, runValidators: true });
+  if (!updated) throw new Error('Reporter contact changed during profile sync');
+  return { contact: updated, contactId };
 }
 
 module.exports = { upsertReporterContact, upsertReporterContactFromPayload, upsertReporterContactFromSubmission };

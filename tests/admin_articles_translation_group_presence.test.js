@@ -64,6 +64,7 @@ test('GET /api/admin/articles/:id/translation-status counts source language as p
       sourceDoc,
       {
         _id: '507f1f77bcf86cd799439202',
+        sourceArticleId: sourceDoc._id,
         lang: 'hi',
         language: 'hi',
         translationKey: 'grp-presence-1',
@@ -97,6 +98,12 @@ test('GET /api/admin/articles/:id/translation-status counts source language as p
     assert.equal(res.body.data.perLang.hi.presence, 'translated');
     assert.equal(res.body.data.perLang.gu.present, false);
     assert.equal(res.body.data.perLang.gu.presence, 'missing');
+    delete groupDocs[1].sourceArticleId;
+    const ambiguous = await request(app)
+      .get('/api/admin/articles/507f1f77bcf86cd799439201/translation-status')
+      .set('Authorization', `Bearer ${token}`);
+    assert.equal(ambiguous.statusCode, 409);
+    assert.equal(ambiguous.body.code, 'TRANSLATION_SOURCE_IDENTITY_INVALID');
   } finally {
     restore(originals);
     mongoose.connection.readyState = prevReadyState;
@@ -143,6 +150,7 @@ test('GET /api/admin/articles/:id includes translationGroupStatus with source an
       },
       {
         _id: '507f1f77bcf86cd799439212',
+        sourceArticleId: sourceDoc._id,
         lang: 'hi',
         language: 'hi',
         translationKey: 'grp-presence-2',
@@ -171,6 +179,12 @@ test('GET /api/admin/articles/:id includes translationGroupStatus with source an
     assert.equal(res.body.translationGroupStatus.siblingArticles.length, 1);
     assert.equal(res.body.translationGroupStatus.siblingArticles[0].slug, 'hindi-child');
     assert.equal(res.body.translationGroupStatus.siblingArticles[0].title, 'Hindi child');
+    delete groupDocs[1].sourceArticleId;
+    const ambiguous = await request(app)
+      .get('/api/admin/articles/507f1f77bcf86cd799439211')
+      .set('Authorization', `Bearer ${token}`);
+    assert.equal(ambiguous.statusCode, 409);
+    assert.equal(ambiguous.body.code, 'TRANSLATION_SOURCE_IDENTITY_INVALID');
   } finally {
     restore(originals);
     mongoose.connection.readyState = prevReadyState;

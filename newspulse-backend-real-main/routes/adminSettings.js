@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const { z } = require('zod');
-const { requireAdminAuth } = require('../../middleware/adminAuth');
+const { requireAdminAuth, requireFounderOnly } = require('../../middleware/adminAuth');
 
 const SystemSetting = require('../../models/SystemSetting');
 const {
@@ -217,7 +217,7 @@ router.get('/public-settings/tickers', requireAdminAuth, (_req, res) => {
 
 // Existing community-reporter settings endpoints (keep for compatibility)
 router.get('/settings/community-reporter', requireAdminAuth, getCommunityReporterSettings);
-router.post('/settings/community-reporter', requireAdminAuth, updateCommunityReporterSettings);
-router.put('/settings/community-reporter', requireAdminAuth, updateCommunityReporterSettings);
+router.post('/settings/community-reporter', requireFounderOnly, updateCommunityReporterSettings);
+router.put('/settings/community-reporter', requireFounderOnly, updateCommunityReporterSettings);
 
 module.exports = router;

@@ -1,15 +1,13 @@
 const express = require('express');
-const { requireAdminAuth, requireAdminModule, requireFounderOrAdmin } = require('../middleware/adminAuth');
-const requireQueueAccess = requireAdminModule('communityReporterQueue');
+const { requireQueueAccess, requireQueueManagement } = require('../middleware/communityReporterAccess');
+const { requireFounderOnly } = require('../middleware/adminAuth');
 const ReporterContact = require('../models/ReporterContact');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const YouthPulseSubmission = require('../models/YouthPulseSubmission');
 const { addStrikeForReporter } = require('../services/reporterSafetyService');
-const News = require('../models/News');
-const mongoose = require('mongoose');
-const { buildArticleCreatorFields } = require('../lib/articleCreator');
-const { upsertReporterContact } = require('../services/reporterContactService');
+const communityHandoff = require('../services/communityDraftFromSubmission');
 const { findReporterContactByIdentifier } = require('../services/reporterLookup.service');
+const { updateReporterStanding } = require('../services/reporterPortalSessionService');
 const {
   createYouthPulseDraft,
   getYouthPulseSubmissionById,
@@ -24,9 +22,6 @@ const {
   YOUTH_PULSE_DESK,
   buildCommunitySubmissionAdminFilter,
   buildSubmissionAdminView,
-  deriveArticleCategoryFromSubmission,
-  deriveArticleSourceFromSubmission,
-  deriveArticleTagsFromSubmission,
   getSubmissionDeskMetadata,
   normalizeWorkflowStatus,
 } = require('../services/communitySubmissionWorkflow');
@@ -61,6 +56,26 @@ const {
 
 const router = express.Router();
 
+// Publish a contributor-addressed message without replaying the decision or touching the CMS draft.
+router.patch('/submissions/:id/reporter-feedback', requireFounderOnly, async (req, res) => {
+  const { id } = req.params;
+  const value = req.body?.reporterFeedback;
+  if (!/^[a-f0-9]{24}$/i.test(id) || (value !== null && (typeof value !== 'string' || !value.trim() || value.trim().length > 2000))) {
+    return res.status(400).json({ ok: false, code: 'INVALID_REPORTER_FEEDBACK' });
+  }
+  try {
+    const updated = await CommunitySubmission.updateOne({
+      _id: id, isDeleted: { $ne: true },
+      status: { $in: ['APPROVED', 'approved', 'REJECTED', 'rejected', 'NEEDS_REVISION', 'needs_revision', 'revision_requested', 'PUBLISHED', 'published'] },
+    }, { $set: { reporterFeedback: value === null ? null : value.trim(), reporterFeedbackBy: req.admin.id, reporterFeedbackAt: new Date() } }, { runValidators: true });
+    if (!updated.matchedCount) return res.status(404).json({ ok: false, code: 'DECIDED_SUBMISSION_NOT_FOUND' });
+    return res.json({ ok: true });
+  } catch (_) {
+    console.error('[community-reporter] feedback update failed');
+    return res.status(500).json({ ok: false, code: 'REPORTER_FEEDBACK_SAVE_FAILED' });
+  }
+});
+
 // --- Final contract: contacts + stories (ONLY under /api/admin/community-reporter) ---
 router.get('/contacts/summary', requireQueueAccess, getReporterContactDirectorySummary);
 router.get('/contacts/state-integrity', requireQueueAccess, getReporterContactDirectoryStateIntegrity);
@@ -69,173 +84,68 @@ router.get('/contacts/removed', requireQueueAccess, listHiddenReporterContacts);
 router.get('/contacts/removed-from-directory', requireQueueAccess, listHiddenReporterContacts);
 router.get('/contacts/:id', requireQueueAccess, getReporterContactDetail);
 router.get('/contacts/:id/profile', requireQueueAccess, getReporterContactProfile);
-router.patch('/contacts/:id', requireFounderOrAdmin, updateReporterContactDirectoryProfile);
+router.patch('/contacts/:id', requireQueueManagement, updateReporterContactDirectoryProfile);
 router.get('/contacts/:id/stories', requireQueueAccess, adminListReporterContactStories);
-router.post('/contacts/backfill', requireFounderOrAdmin, backfillReporterContactsFromSubmissions);
-router.post('/contacts/rebuild', requireFounderOrAdmin, backfillReporterContactsFromSubmissions);
-router.post('/contacts/state-integrity/repair', requireFounderOrAdmin, repairReporterContactDirectoryStateIntegrity);
-router.delete('/contacts/:id', requireFounderOrAdmin, deleteReporterContact);
-router.post('/contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.put('/contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.patch('/contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.delete('/contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.post('/contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.put('/contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.patch('/contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.delete('/contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.post('/contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.put('/contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.patch('/contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.delete('/contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.post('/contacts/:id/deactivate', requireFounderOrAdmin, deactivateReporterContact);
-router.post('/contacts/:id/archive', requireFounderOrAdmin, archiveReporterContact);
-router.patch('/contacts/:id/archive', requireFounderOrAdmin, archiveReporterContact);
-router.delete('/contacts/:id/archive', requireFounderOrAdmin, archiveReporterContact);
-router.post('/contacts/:id/restore', requireFounderOrAdmin, restoreReporterContact);
-router.patch('/contacts/:id/restore', requireFounderOrAdmin, restoreReporterContact);
-router.delete('/contacts/:id/permanent', requireFounderOrAdmin, permanentlyDeleteReporterContact);
-router.post('/contacts/:id/permanent-delete', requireFounderOrAdmin, permanentlyDeleteReporterContact);
-router.delete('/contacts/:id/permanent-delete', requireFounderOrAdmin, permanentlyDeleteReporterContact);
-router.post('/contacts/:id/reassign-stories', requireFounderOrAdmin, reassignReporterContactStories);
-router.post('/contacts/bulk-hide', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/contacts/bulk-remove', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/contacts/bulk-remove-from-directory', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/contacts/bulk-restore', requireFounderOrAdmin, bulkRestoreReporterContacts);
-router.post('/contacts/bulk-delete', requireFounderOrAdmin, bulkPermanentlyDeleteReporterContacts);
-router.post('/contacts/bulk-permanent-delete', requireFounderOrAdmin, bulkPermanentlyDeleteReporterContacts);
-router.delete('/contacts/bulk-permanent', requireFounderOrAdmin, bulkPermanentlyDeleteReporterContacts);
+router.post('/contacts/backfill', requireQueueManagement, backfillReporterContactsFromSubmissions);
+router.post('/contacts/rebuild', requireQueueManagement, backfillReporterContactsFromSubmissions);
+router.post('/contacts/state-integrity/repair', requireQueueManagement, repairReporterContactDirectoryStateIntegrity);
+router.delete('/contacts/:id', requireQueueManagement, deleteReporterContact);
+router.post('/contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.put('/contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.patch('/contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.delete('/contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.post('/contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.put('/contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.patch('/contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.delete('/contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.post('/contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.put('/contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.patch('/contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.delete('/contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.post('/contacts/:id/deactivate', requireQueueManagement, deactivateReporterContact);
+router.post('/contacts/:id/archive', requireQueueManagement, archiveReporterContact);
+router.patch('/contacts/:id/archive', requireQueueManagement, archiveReporterContact);
+router.delete('/contacts/:id/archive', requireQueueManagement, archiveReporterContact);
+router.post('/contacts/:id/restore', requireQueueManagement, restoreReporterContact);
+router.patch('/contacts/:id/restore', requireQueueManagement, restoreReporterContact);
+router.delete('/contacts/:id/permanent', requireQueueManagement, permanentlyDeleteReporterContact);
+router.post('/contacts/:id/permanent-delete', requireQueueManagement, permanentlyDeleteReporterContact);
+router.delete('/contacts/:id/permanent-delete', requireQueueManagement, permanentlyDeleteReporterContact);
+router.post('/contacts/:id/reassign-stories', requireQueueManagement, reassignReporterContactStories);
+router.post('/contacts/bulk-hide', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/contacts/bulk-remove', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/contacts/bulk-remove-from-directory', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/contacts/bulk-restore', requireQueueManagement, bulkRestoreReporterContacts);
+router.post('/contacts/bulk-delete', requireQueueManagement, bulkPermanentlyDeleteReporterContacts);
+router.post('/contacts/bulk-permanent-delete', requireQueueManagement, bulkPermanentlyDeleteReporterContacts);
+router.delete('/contacts/bulk-permanent', requireQueueManagement, bulkPermanentlyDeleteReporterContacts);
 // Community stories: two-stage delete model
-router.delete('/stories/:storyId', requireAdminAuth, deleteCommunityReporterStory); // soft delete
-router.post('/stories/:storyId/restore', requireAdminAuth, restoreCommunityReporterStory);
-router.post('/stories/:storyId/withdraw', requireAdminAuth, withdrawCommunityReporterStory);
-router.delete('/stories/:storyId/permanent', requireAdminAuth, permanentDeleteCommunityReporterStory);
+router.delete('/stories/:storyId', requireQueueManagement, deleteCommunityReporterStory); // soft delete
+router.post('/stories/:storyId/restore', requireQueueManagement, restoreCommunityReporterStory);
+router.post('/stories/:storyId/withdraw', requireQueueManagement, withdrawCommunityReporterStory);
+router.delete('/stories/:storyId/permanent', requireQueueManagement, permanentDeleteCommunityReporterStory);
 // Compatibility aliases
-router.post('/stories/:storyId/permanent-delete', requireAdminAuth, permanentDeleteCommunityReporterStory);
-router.post('/stories/bulk-delete', requireAdminAuth, bulkDeleteCommunityReporterStories);
+router.post('/stories/:storyId/permanent-delete', requireQueueManagement, permanentDeleteCommunityReporterStory);
+router.post('/stories/bulk-delete', requireQueueManagement, bulkDeleteCommunityReporterStories);
 
 // Frontend compatibility: some builds treat CommunitySubmission as "submissions" instead of "stories"
-router.post('/submissions/:id/soft-delete', requireAdminAuth, deleteCommunityReporterStory);
-router.post('/submissions/:id/trash', requireAdminAuth, deleteCommunityReporterStory);
-router.post('/submissions/:id/restore', requireAdminAuth, restoreCommunityReporterStory);
-router.post('/submissions/:id/withdraw', requireAdminAuth, withdrawCommunityReporterStory);
-router.delete('/submissions/:id/permanent', requireAdminAuth, permanentDeleteCommunityReporterStory);
-router.post('/submissions/:id/permanent-delete', requireAdminAuth, permanentDeleteCommunityReporterStory);
+router.post('/submissions/:id/soft-delete', requireQueueManagement, deleteCommunityReporterStory);
+router.post('/submissions/:id/trash', requireQueueManagement, deleteCommunityReporterStory);
+router.post('/submissions/:id/restore', requireQueueManagement, restoreCommunityReporterStory);
+router.post('/submissions/:id/withdraw', requireQueueManagement, withdrawCommunityReporterStory);
+router.delete('/submissions/:id/permanent', requireQueueManagement, permanentDeleteCommunityReporterStory);
+router.post('/submissions/:id/permanent-delete', requireQueueManagement, permanentDeleteCommunityReporterStory);
+// These legacy permanent-removal aliases must also require a prior move to Deleted.
+router.post('/submissions/:id/delete', requireQueueManagement, permanentDeleteCommunityReporterStory);
+router.post('/submissions/:id/hard-delete', requireQueueManagement, permanentDeleteCommunityReporterStory);
 
-// Helper: create or update a draft News article from a submission
-async function upsertDraftFromSubmission(submission, req) {
-  if (!submission) return null;
-  // Skip in test mode or when DB not connected to avoid hanging tests
-  if (process.env.NODE_ENV === 'test' || mongoose.connection?.readyState !== 1) {
-    return null;
-  }
-
-  // Ensure reporter exists in directory and link submission.reporterId
+async function approveCommunitySubmission(req, res) {
   try {
-    const email = String(
-      submission.reporterEmailNorm ||
-      submission.reporterEmail ||
-      submission.email ||
-      (submission.contact && submission.contact.email) ||
-      ''
-    ).trim().toLowerCase();
-
-    const name = String(
-      submission.reporterName ||
-      submission.name ||
-      (submission.contact && submission.contact.name) ||
-      ''
-    ).trim();
-
-    if (email) {
-      const loc = submission.location || submission.locationDetail || {};
-      const phone = submission.contact && submission.contact.phone ? String(submission.contact.phone).trim() : '';
-      const reporterType = submission.sourceType === 'journalist' ? 'journalist' : 'community';
-
-      const { contactId } = await upsertReporterContact({
-        name: name || undefined,
-        email,
-        phone: phone || undefined,
-        city: loc.city || undefined,
-        state: loc.state || undefined,
-        country: loc.country || undefined,
-        reporterType,
-        stats: {
-          lastStoryAt: submission.createdAt || new Date(),
-          lastStoryTitle: submission.headline || undefined,
-        },
-      });
-
-      if (contactId && !submission.reporterId) {
-        try {
-          submission.reporterId = contactId;
-          await submission.save();
-        } catch (_) {}
-      }
-    }
+    const { submission, article, created } = await communityHandoff.createDraftArticleFromSubmission(req.params.id, { req });
+    return res.json({ ok: true, success: true, submission, articleId: String(article._id), created });
   } catch (e) {
-    console.error('[COMMUNITY][DRAFT_UPSERT][contact-upsert] failed', e?.message || e);
+    return communityHandoff.handoffError(res, e);
   }
-
-  const safe = (v) => (v == null ? '' : String(v));
-  const title = safe(submission.headline) || 'Untitled';
-  const body = safe(submission.body || submission.story);
-  const category = deriveArticleCategoryFromSubmission(submission);
-  const tags = deriveArticleTagsFromSubmission(submission);
-  const source = deriveArticleSourceFromSubmission(submission);
-  const track = getSubmissionDeskMetadata(submission).track || null;
-
-  const deriveDescription = () => {
-    const src = body || title;
-    const plain = src.replace(/\s+/g, ' ').trim();
-    return plain.length > 220 ? plain.slice(0, 217) + '...' : plain;
-  };
-
-  let article = null;
-  try {
-    if (submission.linkedArticleId) {
-      try {
-        article = await News.findById(submission.linkedArticleId);
-      } catch (_) {}
-    }
-    if (!article) {
-      article = await News.findOne({ communityReportId: submission._id });
-    }
-
-    if (article) {
-      article.title = title;
-      article.description = deriveDescription();
-      article.content = body;
-      if (category !== undefined) article.category = category;
-      article.track = track;
-      const wasPublished = String(article.status || '').toLowerCase() === 'published';
-      article.status = 'draft';
-      article.language = article.language || 'en';
-      article.source = source;
-      article.communityReportId = submission._id;
-      if (tags && tags.length) article.tags = tags;
-      await article.save();
-      if (wasPublished) await require('../lib/cache').invalidateArticleCaches({ publicVisibilityRemoved: true });
-    } else {
-      article = new News({
-        title,
-        description: deriveDescription(),
-        content: body,
-        category,
-        track,
-        tags,
-        status: 'draft',
-        language: 'en',
-        source,
-        communityReportId: submission._id,
-        ...buildArticleCreatorFields(req),
-      });
-      await article.save();
-    }
-  } catch (e) {
-    console.error('[COMMUNITY][DRAFT_UPSERT][error]', e?.message || e);
-    return null;
-  }
-  return article;
 }
 
 function buildSubmissionListResponse(items) {
@@ -345,20 +255,18 @@ async function updateSubmissionWorkflowStatus(req, res) {
       return res.json({ ok: true, success: true, submission: toYouthPulseAdminDto(submission.toObject ? submission.toObject() : submission) });
     }
 
-    const workflowStatus = normalizeWorkflowStatus(
-      req.body?.status || req.body?.workflowStatus || req.body?.nextStatus,
-      null
-    );
+    const rawStatus = req.body?.status || req.body?.workflowStatus || req.body?.nextStatus;
+    if (['trash', 'deleted'].includes(String(rawStatus).trim().toLowerCase())) {
+      return res.status(400).json({ ok: false, message: 'Use the dedicated trash action to remove a submission.' });
+    }
+    const workflowStatus = normalizeWorkflowStatus(rawStatus, null);
     if (!workflowStatus || !WORKFLOW_STATUSES.includes(workflowStatus)) {
       return res.status(400).json({ ok: false, message: 'Invalid workflow status' });
     }
 
-    const submission = await CommunitySubmission.findById(id);
-    if (!submission) return res.status(404).json({ ok: false, message: 'Submission not found' });
-
-    if (workflowStatus === 'PUBLISHED' && !submission.linkedArticleId) {
-      return res.status(409).json({ ok: false, message: 'Publish handoff required before marking submission as PUBLISHED' });
-    }
+    if (workflowStatus === 'PUBLISHED') return communityHandoff.publisherRequired(res);
+    if (workflowStatus === 'APPROVED') return approveCommunitySubmission(req, res);
+    const submission = loaded.submission;
 
     submission.status = workflowStatus;
     if (workflowStatus !== 'REJECTED') {
@@ -415,42 +323,29 @@ async function createSubmissionPublishHandoff(req, res) {
       });
     }
 
-    const submission = await CommunitySubmission.findById(id);
-    if (!submission) return res.status(404).json({ ok: false, message: 'Submission not found' });
-
-    const currentStatus = normalizeWorkflowStatus(submission.status, submission.status);
-    if (currentStatus !== 'APPROVED' && currentStatus !== 'PUBLISHED') {
-      return res.status(409).json({ ok: false, message: 'Submission must be APPROVED before publish handoff' });
-    }
-
-    const article = await upsertDraftFromSubmission(submission, req);
-    if (article && article._id) {
-      submission.linkedArticleId = article._id;
-      try { submission.articleId = article._id; } catch (_) {}
-      await submission.save().catch(() => {});
-    }
+    const { submission, article, created } = await communityHandoff.createDraftArticleFromSubmission(id, { req, requireApproved: true });
 
     return res.json({
       ok: true,
       success: true,
-      handoff: 'draft_created',
-      articleId: article && article._id ? String(article._id) : null,
+      handoff: created ? 'draft_created' : 'existing_article',
+      created,
+      articleId: String(article._id),
       submissionId: String(submission._id),
       submissionStatus: submission.status,
       sourceType: 'community_reporter',
       desk: getSubmissionDeskMetadata(submission).desk || null,
     });
   } catch (e) {
-    console.error('[ADMIN_COMMUNITY_REPORTER][publish-handoff] error', e?.message || e);
-    return res.status(500).json({ ok: false, message: 'Failed to create publish handoff' });
+    return communityHandoff.handoffError(res, e);
   }
 }
 
 // Placeholder admin community-reporter routes to ensure server boots.
 // Keep responses minimal; real implementations can extend these.
 router.get('/submissions', requireQueueAccess, (req, res) => listAdminSubmissions(req, res));
-router.patch('/submissions/:id/status', requireAdminAuth, updateSubmissionWorkflowStatus);
-router.post('/submissions/:id/publish-handoff', requireAdminAuth, createSubmissionPublishHandoff);
+router.patch('/submissions/:id/status', requireQueueAccess, updateSubmissionWorkflowStatus);
+router.post('/submissions/:id/publish-handoff', requireQueueAccess, createSubmissionPublishHandoff);
 
 async function loadYouthPulseQueueSubmission(id) {
   return getYouthPulseSubmissionById(id);
@@ -550,17 +445,17 @@ router.get('/youth-pulse/submissions/:id', requireQueueAccess, async (req, res) 
     return res.status(500).json({ ok: false, message: 'Failed to load Youth Pulse submission' });
   }
 });
-router.patch('/youth-pulse/submissions/:id/status', requireAdminAuth, updateYouthPulseQueueStatus);
-router.post('/youth-pulse/submissions/:id/approve', requireAdminAuth, async (req, res) => {
+router.patch('/youth-pulse/submissions/:id/status', requireQueueAccess, updateYouthPulseQueueStatus);
+router.post('/youth-pulse/submissions/:id/approve', requireQueueAccess, async (req, res) => {
   req.body = { ...(req.body || {}), status: 'approved' };
   return updateYouthPulseQueueStatus(req, res);
 });
-router.post('/youth-pulse/submissions/:id/reject', requireAdminAuth, async (req, res) => {
+router.post('/youth-pulse/submissions/:id/reject', requireQueueAccess, async (req, res) => {
   req.body = { ...(req.body || {}), status: 'rejected' };
   return updateYouthPulseQueueStatus(req, res);
 });
-router.post('/youth-pulse/submissions/:id/create-draft', requireAdminAuth, createYouthPulseQueueDraft);
-router.post('/youth-pulse/submissions/:id/publish-handoff', requireAdminAuth, createYouthPulseQueueDraft);
+router.post('/youth-pulse/submissions/:id/create-draft', requireQueueAccess, createYouthPulseQueueDraft);
+router.post('/youth-pulse/submissions/:id/publish-handoff', requireQueueAccess, createYouthPulseQueueDraft);
 
 // GET /admin/community/journalist-applications
 router.get('/journalist-applications', requireQueueAccess, async (req, res) => {
@@ -619,7 +514,7 @@ router.get('/journalist-applications', requireQueueAccess, async (req, res) => {
 });
 
 // POST /admin/community/journalist-applications/:id/verify
-router.post('/journalist-applications/:id/verify', requireAdminAuth, async (req, res) => {
+router.post('/journalist-applications/:id/verify', requireQueueManagement, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { contact, kind, identifier } = await findReporterContactByIdentifier(id);
@@ -627,15 +522,13 @@ router.post('/journalist-applications/:id/verify', requireAdminAuth, async (req,
       return res.status(400).json({ ok: false, message: 'Invalid reporter id' });
     }
     if (!contact) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
-    contact.reporterType = 'journalist';
-    contact.verificationLevel = 'verified';
-    contact.status = 'active';
-    contact.verifiedBy = (req.admin && (req.admin.email || req.admin.id)) || 'system';
-    contact.verifiedAt = new Date();
-    if (typeof contact.save === 'function') {
-      await contact.save();
-    }
-    return res.json({ ok: true, contact, lookup: { kind, identifier } });
+    // Verification is not an implicit reactivation of a suspended account.
+    const verified = await ReporterContact.findOneAndUpdate({ _id: contact._id }, {
+      $set: { reporterType: 'journalist', verificationLevel: 'verified', verifiedAt: new Date(),
+        verifiedBy: req.admin?.id || req.admin?._id || null },
+    }, { new: true });
+    if (!verified) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
+    return res.json({ ok: true, contact: verified, lookup: { kind, identifier } });
   } catch (e) {
     console.error('[ADMIN_COMMUNITY_REPORTER][verify] error', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to verify journalist' });
@@ -643,7 +536,7 @@ router.post('/journalist-applications/:id/verify', requireAdminAuth, async (req,
 });
 
 // POST /admin/community/journalist-applications/:id/reject
-router.post('/journalist-applications/:id/reject', requireAdminAuth, async (req, res) => {
+router.post('/journalist-applications/:id/reject', requireQueueManagement, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { reason } = req.body || {};
@@ -652,15 +545,11 @@ router.post('/journalist-applications/:id/reject', requireAdminAuth, async (req,
       return res.status(400).json({ ok: false, message: 'Invalid reporter id' });
     }
     if (!contact) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
-    contact.reporterType = 'journalist';
-    contact.verificationLevel = 'revoked';
-    if (reason) {
-      contact.behaviourNotes = contact.behaviourNotes || [];
-      contact.behaviourNotes.push({ note: String(reason), createdBy: (req.admin && (req.admin.email || req.admin.id)) || 'system' });
-    }
-    if (typeof contact.save === 'function') {
-      await contact.save();
-    }
+    const updated = await ReporterContact.findOneAndUpdate({ _id: contact._id }, {
+      $set: { reporterType: 'journalist', verificationLevel: 'revoked' },
+      ...(reason ? { $push: { behaviourNotes: { note: String(reason), createdBy: req.admin?.email || req.admin?.id || 'system' } } } : {}),
+    }, { new: true });
+    if (!updated) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
     return res.json({ ok: true, lookup: { kind, identifier } });
   } catch (e) {
     console.error('[ADMIN_COMMUNITY_REPORTER][reject] error', e?.message || e);
@@ -669,7 +558,7 @@ router.post('/journalist-applications/:id/reject', requireAdminAuth, async (req,
 });
 
 // NEW: POST /admin/community/reporters/:id/status
-router.post('/reporters/:id/status', requireAdminAuth, async (req, res) => {
+router.post('/reporters/:id/status', requireQueueManagement, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { status, verificationLevel, addStrike, note } = req.body || {};
@@ -678,27 +567,27 @@ router.post('/reporters/:id/status', requireAdminAuth, async (req, res) => {
       return res.status(400).json({ ok: false, message: 'Invalid reporter id' });
     }
     if (!contact) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
+    const update = {};
     const allowedStatus = ['active','watchlist','suspended','banned'];
     if (status) {
       if (!allowedStatus.includes(status)) return res.status(400).json({ ok: false, message: 'Invalid status' });
-      contact.status = status;
+      update.$set = { status };
     }
     const allowedVerif = ['community_default','pending','verified','limited','revoked'];
     if (verificationLevel) {
       if (!allowedVerif.includes(verificationLevel)) return res.status(400).json({ ok: false, message: 'Invalid verificationLevel' });
-      contact.verificationLevel = verificationLevel;
+      update.$set = { ...update.$set, verificationLevel };
     }
     if (addStrike === true) {
-      contact.ethicsStrikes = (contact.ethicsStrikes || 0) + 1;
+      update.$inc = { ethicsStrikes: 1 };
     }
     if (note) {
-      contact.behaviourNotes = contact.behaviourNotes || [];
-      contact.behaviourNotes.push({ note: String(note), createdBy: (req.admin && (req.admin.email || req.admin.id)) || 'system' });
+      update.$push = { behaviourNotes: { note: String(note), createdBy: (req.admin && (req.admin.email || req.admin.id)) || 'system' } };
     }
-    if (typeof contact.save === 'function') {
-      await contact.save();
-    }
-    return res.json({ ok: true, contact, lookup: { kind, identifier } });
+    const updated = status ? await updateReporterStanding(contact._id, update, `standing_${status}`)
+      : await ReporterContact.findOneAndUpdate({ _id: contact._id }, update, { new: true });
+    if (!updated) return res.status(404).json({ ok: false, message: 'Reporter contact not found' });
+    return res.json({ ok: true, contact: updated, lookup: { kind, identifier } });
   } catch (e) {
     console.error('[ADMIN_COMMUNITY_REPORTER][status] error', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to update reporter status' });
@@ -730,9 +619,19 @@ router.get('/submissions/:id', requireQueueAccess, async (req, res) => {
   }
 });
 
+// An editorial decision never authorizes removal. Refuse the old override
+// before loading the story; only the dedicated trash/permanent routes remove it.
+function refuseDecisionHardDelete(req, res, next) {
+  const flags = [req.query?.hard, req.query?.hardDelete, req.body?.hard, req.body?.hardDelete];
+  if (flags.some(flag => flag === true || flag === 1 || flag === '1' || flag === 'true')) {
+    return res.status(400).json({ ok: false, success: false, code: 'HARD_DELETE_NOT_SUPPORTED', message: 'Use the dedicated permanent-delete action after moving the story to Deleted.' });
+  }
+  return next();
+}
+
 // POST /api/admin/community-reporter/submissions/:id/decision
 // Accepts body { decision: 'approve'|'reject', rejectReason?, status? } and maps to internal status
-router.post('/submissions/:id/decision', requireAdminAuth, async (req, res) => {
+router.post('/submissions/:id/decision', requireQueueAccess, refuseDecisionHardDelete, async (req, res) => {
   try {
     const { id } = req.params || {};
     if (!id) {
@@ -741,6 +640,12 @@ router.post('/submissions/:id/decision', requireAdminAuth, async (req, res) => {
     const isObjectIdLike = /^[a-fA-F0-9]{24}$/.test(id);
     if (!isObjectIdLike) {
       return res.status(400).json({ ok: false, success: false, status: 400, message: 'Invalid submission id format' });
+    }
+    const decision = String(req.body?.decision || req.body?.status || req.body?.action || '').trim().toLowerCase();
+    if (['approve', 'approved', 'ok'].includes(decision)) return approveCommunitySubmission(req, res);
+    if (['publish', 'published'].includes(decision)) return communityHandoff.publisherRequired(res);
+    if (!['reject', 'rejected', 'deny', 'denied'].includes(decision)) {
+      return res.status(400).json({ ok: false, success: false, status: 400, message: 'Invalid decision. Use the dedicated trash action to remove a submission.' });
     }
     let submission;
     try {
@@ -755,45 +660,8 @@ router.post('/submissions/:id/decision', requireAdminAuth, async (req, res) => {
 
     const prevStatus = submission.status;
 
-    // Support multiple input keys: decision, status, action
-    const decisionInput = (req.body && (req.body.decision || req.body.status || req.body.action)) || '';
-    const decisionRaw = String(decisionInput).trim().toLowerCase();
-    const rejectReason = (req.body && (req.body.rejectReason || req.body.reason)) || undefined;
-    const hardDelete = Boolean(req.query.hard === '1' || req.query.hard === 'true' || req.body?.hard === true || req.body?.hardDelete === true);
-
-    try {
-      console.log('[ADMIN_COMMUNITY][decision]', { hardDelete });
-    } catch (_) {}
-
-    // Extended synonym lists
-    const approveSet = new Set(['approve','approved','publish','published','ok']);
-    const rejectSet = new Set(['reject','rejected','deny','denied','trash','delete','deleted','remove','discard']);
-
-    if (approveSet.has(decisionRaw)) {
-      submission.status = 'APPROVED';
-      submission.rejectReason = undefined;
-      // Create or update a draft News article linked to this submission
-      let article = await upsertDraftFromSubmission(submission, req);
-      if (article && article._id) {
-        submission.linkedArticleId = article._id;
-        try { submission.articleId = article._id; } catch (_) {}
-      }
-    } else if (rejectSet.has(decisionRaw)) {
-      if (hardDelete === true) {
-        try {
-          const del = await CommunitySubmission.deleteOne({ _id: id });
-          console.log('[ADMIN_COMMUNITY][decision][hard-delete] id=%s deleted=%j', id, del);
-          return res.json({ ok: true, success: true, deleted: true, submissionId: id });
-        } catch (delErr) {
-          console.error('[ADMIN_COMMUNITY][decision][hard-delete][error]', delErr?.message || delErr);
-          return res.status(500).json({ ok: false, success: false, status: 500, message: 'Failed to hard delete submission' });
-        }
-      }
-      submission.status = 'REJECTED';
-      submission.rejectReason = rejectReason || 'Not specified';
-    } else {
-      return res.status(400).json({ ok: false, success: false, status: 400, message: 'Invalid decision' });
-    }
+    submission.status = 'REJECTED';
+    submission.rejectReason = req.body?.rejectReason || req.body?.reason || 'Not specified';
 
     // Audit metadata if fields exist
     try {
@@ -831,16 +699,10 @@ router.post('/submissions/:id/decision', requireAdminAuth, async (req, res) => {
       console.error('[community decision][save-error]', saveErr?.message || saveErr);
       // Fallback for legacy docs failing validation: perform direct update without full validation
       try {
-        const setObj = { status: submission.status };
-        if (submission.status === 'REJECTED') {
-          setObj.rejectReason = submission.rejectReason || 'Not specified';
-        } else {
-          setObj.rejectReason = undefined;
-        }
+        const setObj = { status: 'REJECTED', rejectReason: submission.rejectReason };
         if ('decisionBy' in submission) setObj.decisionBy = (req.admin && (req.admin.email || req.admin.id)) || 'system';
         if ('decisionAt' in submission) setObj.decisionAt = new Date();
         if ('updatedAt' in submission) setObj.updatedAt = new Date();
-        if (submission.linkedArticleId) setObj.linkedArticleId = submission.linkedArticleId;
         const upd = await CommunitySubmission.updateOne({ _id: submission._id }, { $set: setObj });
         console.log('[community decision][fallback-update]', upd);
 
@@ -873,99 +735,14 @@ router.post('/submissions/:id/decision', requireAdminAuth, async (req, res) => {
 });
 
 // Explicit action endpoints used by some admin UI builds
-router.post('/submissions/:id/approve', requireAdminAuth, async (req, res) => {
-  try {
-    const { id } = req.params || {};
-    if (!id || !/^[a-fA-F0-9]{24}$/.test(id)) {
-      return res.status(400).json({ ok: false, message: 'Invalid submission id' });
-    }
-    const submission = await CommunitySubmission.findById(id);
-    if (!submission) return res.status(404).json({ ok: false, message: 'Submission not found' });
-    const prevStatus = submission.status;
-    submission.status = 'APPROVED';
-    submission.rejectReason = undefined;
-    // Ensure a draft article exists/updated for this submission
-    let article = await upsertDraftFromSubmission(submission, req);
-    if (article && article._id) {
-      submission.linkedArticleId = article._id;
-      try { submission.articleId = article._id; } catch (_) {}
-    }
-    try {
-      if ('decisionBy' in submission) submission.decisionBy = (req.admin && (req.admin.email || req.admin.id)) || 'system';
-      if ('decisionAt' in submission) submission.decisionAt = new Date();
-      if ('updatedAt' in submission) submission.updatedAt = new Date();
-    } catch (_) {}
-    try {
-      await submission.save();
+router.post('/submissions/:id/approve', requireQueueAccess, refuseDecisionHardDelete, approveCommunitySubmission);
 
-      // Contributor network stats sync (best-effort)
-      try {
-        const {
-          resolveAndAttachForSubmission,
-          updateReporterProfileStatsForStatusChange,
-        } = require('../services/reporterIdentityResolution.service');
-        const link = await resolveAndAttachForSubmission(submission, { req });
-        const profileId = submission.reporterProfileId || link?.profileId;
-        if (profileId) {
-          await updateReporterProfileStatsForStatusChange({ profileId, fromStatus: prevStatus, toStatus: 'APPROVED' });
-        }
-      } catch (_) {}
-
-      return res.json({ ok: true, success: true, submission, articleId: submission.linkedArticleId || null });
-    } catch (e) {
-      // Fallback update without validation
-      try {
-        const setObj = { status: 'APPROVED', rejectReason: undefined };
-        if ('decisionBy' in submission) setObj.decisionBy = (req.admin && (req.admin.email || req.admin.id)) || 'system';
-        if ('decisionAt' in submission) setObj.decisionAt = new Date();
-        if ('updatedAt' in submission) setObj.updatedAt = new Date();
-        if (submission.linkedArticleId) setObj.linkedArticleId = submission.linkedArticleId;
-        const upd = await CommunitySubmission.updateOne({ _id: submission._id }, { $set: setObj });
-        console.log('[ADMIN_COMMUNITY][approve][fallback-update]', upd);
-
-        // Contributor network stats sync (best-effort)
-        try {
-          const {
-            resolveAndAttachForSubmission,
-            updateReporterProfileStatsForStatusChange,
-          } = require('../services/reporterIdentityResolution.service');
-          const link = await resolveAndAttachForSubmission(submission, { req });
-          const profileId = submission.reporterProfileId || link?.profileId;
-          if (profileId) {
-            await updateReporterProfileStatsForStatusChange({ profileId, fromStatus: prevStatus, toStatus: 'APPROVED' });
-          }
-        } catch (_) {}
-
-        const fresh = await CommunitySubmission.findById(submission._id).lean();
-        return res.json({ ok: true, success: true, submission: fresh, articleId: submission.linkedArticleId || null });
-      } catch (ue) {
-        console.error('[ADMIN_COMMUNITY][approve][fallback-error]', ue?.message || ue);
-        return res.status(500).json({ ok: false, success: false, message: 'Approve failed', error: ue?.message || String(ue) });
-      }
-    }
-  } catch (e) {
-    console.error('[ADMIN_COMMUNITY][approve][error]', e?.message || e);
-    return res.status(500).json({ ok: false, success: false, message: 'Approve failed' });
-  }
-});
-
-router.post('/submissions/:id/reject', requireAdminAuth, async (req, res) => {
+router.post('/submissions/:id/reject', requireQueueAccess, refuseDecisionHardDelete, async (req, res) => {
   try {
     const { id } = req.params || {};
     const rejectReason = (req.body && (req.body.rejectReason || req.body.reason)) || 'Not specified';
-    const hardDelete = Boolean(req.query.hard === '1' || req.query.hard === 'true' || req.body?.hard === true || req.body?.hardDelete === true);
     if (!id || !/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(400).json({ ok: false, message: 'Invalid submission id' });
-    }
-    if (hardDelete) {
-      try {
-        const del = await CommunitySubmission.deleteOne({ _id: id });
-        console.log('[ADMIN_COMMUNITY][reject][hard-delete]', { id, del });
-        return res.json({ ok: true, success: true, deleted: true, submissionId: id });
-      } catch (delErr) {
-        console.error('[ADMIN_COMMUNITY][reject][hard-delete][error]', delErr?.message || delErr);
-        return res.status(500).json({ ok: false, success: false, message: 'Failed to hard delete' });
-      }
     }
     const submission = await CommunitySubmission.findById(id);
     if (!submission) return res.status(404).json({ ok: false, message: 'Submission not found' });
@@ -1041,101 +818,6 @@ router.post('/submissions/:id/reject', requireAdminAuth, async (req, res) => {
   } catch (e) {
     console.error('[ADMIN_COMMUNITY][reject][error]', e?.message || e);
     return res.status(500).json({ ok: false, success: false, message: 'Reject failed' });
-  }
-});
-
-// Restore a rejected submission back to pending review
-// POST /api/admin/community-reporter/submissions/:id/restore
-router.post('/submissions/:id/restore', requireAdminAuth, async (req, res) => {
-  try {
-    const { id } = req.params || {};
-    if (!id || !/^[a-fA-F0-9]{24}$/.test(id)) {
-      return res.status(400).json({ ok: false, message: 'Invalid submission id' });
-    }
-    const submission = await CommunitySubmission.findById(id);
-    if (!submission) return res.status(404).json({ ok: false, message: 'Submission not found' });
-    const prevStatus = submission.status;
-    submission.status = 'under_review';
-    submission.rejectReason = undefined;
-    try {
-      if ('updatedAt' in submission) submission.updatedAt = new Date();
-      await submission.save();
-
-      // Contributor network stats sync (best-effort)
-      try {
-        const {
-          resolveAndAttachForSubmission,
-          updateReporterProfileStatsForStatusChange,
-        } = require('../services/reporterIdentityResolution.service');
-        const link = await resolveAndAttachForSubmission(submission, { req });
-        const profileId = submission.reporterProfileId || link?.profileId;
-        if (profileId) {
-          await updateReporterProfileStatsForStatusChange({ profileId, fromStatus: prevStatus, toStatus: 'under_review' });
-        }
-      } catch (_) {}
-
-      return res.json({ ok: true, success: true, submission });
-    } catch (e) {
-      // fallback
-      try {
-        const setObj = { status: 'under_review', rejectReason: undefined };
-        if ('updatedAt' in submission) setObj.updatedAt = new Date();
-        const upd = await CommunitySubmission.updateOne({ _id: submission._id }, { $set: setObj });
-        console.log('[ADMIN_COMMUNITY][restore][fallback-update]', upd);
-
-        // Contributor network stats sync (best-effort)
-        try {
-          const {
-            resolveAndAttachForSubmission,
-            updateReporterProfileStatsForStatusChange,
-          } = require('../services/reporterIdentityResolution.service');
-          const link = await resolveAndAttachForSubmission(submission, { req });
-          const profileId = submission.reporterProfileId || link?.profileId;
-          if (profileId) {
-            await updateReporterProfileStatsForStatusChange({ profileId, fromStatus: prevStatus, toStatus: setObj.status });
-          }
-        } catch (_) {}
-
-        const fresh = await CommunitySubmission.findById(submission._id).lean();
-        return res.json({ ok: true, success: true, submission: fresh });
-      } catch (ue) {
-        console.error('[ADMIN_COMMUNITY][restore][fallback-error]', ue?.message || ue);
-        return res.status(500).json({ ok: false, success: false, message: 'Restore failed', error: ue?.message || String(ue) });
-      }
-    }
-  } catch (e) {
-    console.error('[ADMIN_COMMUNITY][restore][error]', e?.message || e);
-    return res.status(500).json({ ok: false, success: false, message: 'Restore failed' });
-  }
-});
-
-// Permanent delete of a submission (from Rejected/Trash view)
-// POST /api/admin/community-reporter/submissions/:id/delete
-// Also support /hard-delete as alias
-router.post('/submissions/:id/delete', requireAdminAuth, async (req, res) => {
-  try {
-    const { id } = req.params || {};
-    if (!id || !/^[a-fA-F0-9]{24}$/.test(id)) {
-      return res.status(400).json({ ok: false, message: 'Invalid submission id' });
-    }
-    const del = await CommunitySubmission.deleteOne({ _id: id });
-    return res.json({ ok: true, success: true, deleted: del?.deletedCount === 1, submissionId: id });
-  } catch (e) {
-    console.error('[ADMIN_COMMUNITY][delete][error]', e?.message || e);
-    return res.status(500).json({ ok: false, success: false, message: 'Delete failed' });
-  }
-});
-router.post('/submissions/:id/hard-delete', requireAdminAuth, async (req, res) => {
-  try {
-    const { id } = req.params || {};
-    if (!id || !/^[a-fA-F0-9]{24}$/.test(id)) {
-      return res.status(400).json({ ok: false, message: 'Invalid submission id' });
-    }
-    const del = await CommunitySubmission.deleteOne({ _id: id });
-    return res.json({ ok: true, success: true, deleted: del?.deletedCount === 1, submissionId: id });
-  } catch (e) {
-    console.error('[ADMIN_COMMUNITY][hard-delete][error]', e?.message || e);
-    return res.status(500).json({ ok: false, success: false, message: 'Hard delete failed' });
   }
 });
 

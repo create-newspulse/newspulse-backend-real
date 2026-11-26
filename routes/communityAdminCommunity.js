@@ -1,8 +1,8 @@
 const express = require('express');
-const mongoose = require('mongoose');
 const CommunitySubmission = require('../models/CommunitySubmission');
-const { createDraftArticleFromSubmission } = require('../services/communityDraftFromSubmission');
+const communityHandoff = require('../services/communityDraftFromSubmission');
 const { requireAdminAuth } = require('../middleware/adminAuth');
+const { requireQueueAccess } = require('../middleware/communityReporterAccess');
 
 const router = express.Router();
 
@@ -62,7 +62,7 @@ router.get('/:id', requireAdminAuth, async (req, res) => {
 
 // POST /api/community/admin/community/:id/decision
 // body: { action: 'APPROVE' | 'REJECT', rejectReasonCode?, rejectReasonNote? }
-router.post('/:id/decision', requireAdminAuth, async (req, res) => {
+router.post('/:id/decision', requireQueueAccess, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { action, rejectReasonCode, rejectReasonNote } = req.body || {};
@@ -70,38 +70,28 @@ router.post('/:id/decision', requireAdminAuth, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid id' });
     }
     const normalized = String(action || '').trim().toUpperCase();
+    if (['PUBLISH', 'PUBLISHED'].includes(normalized)) return communityHandoff.publisherRequired(res);
     if (!['APPROVE', 'REJECT'].includes(normalized)) {
       return res.status(400).json({ success: false, message: 'Invalid action' });
     }
 
-    const doc = await CommunitySubmission.findById(id);
-    if (!doc) return res.status(404).json({ success: false, message: 'Not found' });
-
+    let doc;
     if (normalized === 'APPROVE') {
-      doc.status = 'APPROVED';
-      doc.rejectReason = undefined;
-      doc.rejectReasonCode = undefined;
-      doc.rejectReasonNote = undefined;
-    } else if (normalized === 'REJECT') {
+      try {
+        ({ submission: doc } = await communityHandoff.createDraftArticleFromSubmission(id, { req }));
+      } catch (e) {
+        return communityHandoff.handoffError(res, e);
+      }
+    } else {
+      doc = await CommunitySubmission.findById(id);
+      if (!doc) return res.status(404).json({ success: false, message: 'Not found' });
       doc.status = 'REJECTED';
       // Store codes/notes for traceability, keep legacy rejectReason for compatibility
       doc.rejectReasonCode = (rejectReasonCode || '').toString().trim() || undefined;
       doc.rejectReasonNote = (rejectReasonNote || '').toString().trim() || undefined;
       doc.rejectReason = doc.rejectReasonNote || 'Rejected';
-    }
-    doc.decisionBy = req.admin?.email || req.admin?.id || 'admin';
-
-    await doc.save();
-
-    // On approve, upsert/create a draft for Draft Desk
-    let article = null;
-    if (doc.status === 'APPROVED') {
-      try {
-        const result = await createDraftArticleFromSubmission(doc._id.toString());
-        article = result.article || null;
-      } catch (e) {
-        console.error('[COMMUNITY_ADMIN][decision-approve-draft-error]', e?.message || e);
-      }
+      doc.decisionBy = req.admin?.email || req.admin?.id || 'admin';
+      await doc.save();
     }
 
     return res.json({ success: true, ok: true, item: {
@@ -111,7 +101,7 @@ router.post('/:id/decision', requireAdminAuth, async (req, res) => {
       rejectReasonCode: doc.rejectReasonCode || null,
       rejectReasonNote: doc.rejectReasonNote || null,
       updatedAt: doc.updatedAt,
-      draftArticleId: article ? article._id.toString() : (doc.linkedArticleId ? doc.linkedArticleId.toString() : null),
+      draftArticleId: doc.linkedArticleId ? doc.linkedArticleId.toString() : null,
     }});
   } catch (e) {
     console.error('[COMMUNITY_ADMIN][decision-error]', e?.message || e);

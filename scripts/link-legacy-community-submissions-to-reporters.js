@@ -1,8 +1,6 @@
 /**
- * One-time migration: link legacy unowned CommunitySubmission records to Reporter Portal accounts.
- *
- * Default is dry-run only. Pass --confirm to apply eligible links.
- * Logs only aggregate counts by default.
+ * Read-only legacy identity diagnostics. Email agreement is not proof of submission.
+ * No combination of CLI arguments may assign a private portal owner.
  */
 require('dotenv').config();
 
@@ -210,37 +208,13 @@ async function summarizeReporter(reporter) {
   };
 }
 
-async function applyEligibleLink(link) {
-  if (!link || !link.submissionId || !link.reporterId) {
-    return { matchedCount: 0, modifiedCount: 0 };
-  }
-  return CommunitySubmission.updateMany(
-    {
-      $and: [
-        { _id: link.submissionId },
-        ownerMissingFilter(),
-        {
-          $or: [
-            { reporterId: { $exists: false } },
-            { reporterId: null },
-            { reporterId: '' },
-            { reporterId: link.reporterId },
-          ],
-        },
-      ],
-    },
-    {
-      $set: {
-        reporterAccountId: link.reporterId,
-        reporterId: link.reporterId,
-        reporterEmailNorm: link.email,
-      },
-    }
-  );
+function assertReadOnly(args) {
+  if (args.confirm) throw new Error('Email-based ownership assignment is disabled. Separate verified reconciliation is required.');
 }
 
 async function runMigration(options = {}) {
   const args = options.args || parseArgs(options.argv || process.argv.slice(2));
+  assertReadOnly(args);
   const reporterQuery = ReporterContact.find(portalEligibleReporterFilter(args)).sort({ _id: 1 });
   if (typeof reporterQuery.select === 'function') reporterQuery.select('_id email emailLower');
   const reporters = await reporterQuery.lean();
@@ -249,47 +223,43 @@ async function runMigration(options = {}) {
     submissionFilter.$and = [emailMatchFilter(args.reporterEmail)];
   }
   const submissionQuery = CommunitySubmission.find(submissionFilter)
-    .select('_id reporterAccountId reporterId reporterEmailNorm reporterEmail email contact.email')
+    .select('_id submittedByAccountId reporterAccountId reporterId reporterEmailNorm reporterEmail email contact.email')
     .sort({ _id: 1 });
   if (args.limit) submissionQuery.limit(args.limit);
   const submissions = await submissionQuery.lean();
-  const { counts, eligibleLinks } = classifySubmissions(submissions, reporters);
+  const { counts } = classifySubmissions(submissions, reporters);
   const matchSummary = summarizeReporterEmailMatches(submissions, reporters);
-  const writes = [];
-
-  if (args.confirm) {
-    for (const link of eligibleLinks) {
-      const result = await applyEligibleLink(link);
-      writes.push({
-        verifiedReporter: link.reporterId,
-        matchedCount: result.matchedCount || result.n || 0,
-        modifiedCount: result.modifiedCount || result.nModified || 0,
-      });
-    }
+  const ownershipReview = { confirmed: 0, noSubmittingAccountWitness: 0, conflictingOrInvalidBinding: 0 };
+  for (const row of submissions) {
+    if (row.submittedByAccountId == null) ownershipReview.noSubmittingAccountWitness++;
+    else if (row.submittedByAccountId instanceof mongoose.Types.ObjectId && row.reporterAccountId instanceof mongoose.Types.ObjectId
+      && row.submittedByAccountId.equals(row.reporterAccountId)) ownershipReview.confirmed++;
+    else ownershipReview.conflictingOrInvalidBinding++;
   }
 
   return {
-    mode: args.confirm ? 'confirm' : 'dry-run',
+    mode: 'dry-run',
     reporterCount: reporters.length,
     totalSubmissions: submissions.length,
     matchedReporterCount: matchSummary.matchedReporterCount,
     unmatchedReporterEmailCount: matchSummary.unmatchedReporterEmailCount,
     ...counts,
     counts,
-    writes,
+    ownershipReview,
+    writes: [],
   };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  assertReadOnly(args);
   const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
   if (!uri || uri === 'YOUR_MONGO_URI_HERE') {
     console.error('MONGODB_URI (or legacy MONGO_URI) not set. Aborting.');
     process.exit(1);
   }
 
-  await mongoose.connect(uri);
-  console.log(JSON.stringify({ mode: args.confirm ? 'confirm' : 'dry-run', confirmRequired: !args.confirm }, null, 2));
+  await mongoose.connect(uri, { autoIndex: false, autoCreate: false });
   const result = await runMigration({ args });
   console.log(JSON.stringify(result, null, 2));
   await mongoose.disconnect();
@@ -304,7 +274,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  applyEligibleLink,
   buildReporterEmailMap,
   classifySubmissions,
   emailMatchFilter,

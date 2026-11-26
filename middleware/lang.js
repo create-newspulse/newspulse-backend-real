@@ -31,7 +31,21 @@ function langMiddleware(req, _res, next) {
   next();
 }
 
+// The interface locale and the reporter's language preferences are not the story's source.
+function readCommunityStoryLanguage(req, res, next) {
+  const value = req.body?.originalLanguage;
+  if (value == null || value === '') return next();
+  const language = typeof value === 'string' ? value.trim().toLowerCase() : null;
+  if (!['en', 'hi', 'gu'].includes(language)) {
+    return res.status(400).json({ ok: false, success: false, code: 'VALIDATION_FAILED',
+      message: 'originalLanguage must be en, hi or gu.' });
+  }
+  req.communityStoryLanguage = language;
+  return next();
+}
+
 module.exports = {
   langMiddleware,
   normalizeLanguage,
+  readCommunityStoryLanguage,
 };

@@ -66,9 +66,11 @@ test('notifyArticleContentInvalidation bumps public version and emits article de
   assert.ok(targets.paths.includes('/news/source-slug'));
   assert.ok(targets.paths.includes('/hi/news/hi-source-slug'));
   assert.ok(targets.paths.includes('/gu/news/gu-source-slug'));
-  assert.ok(targets.paths.includes('/category/science-technology'));
-  assert.ok(targets.paths.includes('/hi/category/science-technology'));
-  assert.ok(targets.paths.includes('/gu/category/science-technology'));
+  for (const prefix of ['', '/hi', '/gu']) {
+    assert.ok(targets.paths.includes(`${prefix}/science-technology`));
+    assert.ok(!targets.paths.includes(`${prefix}/category/science-technology`));
+    assert.ok(!targets.paths.includes(`${prefix}/tech`));
+  }
   assert.ok(targets.tags.includes('article:69c832dfa5f8e74cf2bf87b7'));
   assert.ok(targets.tags.includes('translation-group:69c832dfa5f8e74cf2bf87b6'));
   assert.ok(targets.tags.includes('category:tech'));

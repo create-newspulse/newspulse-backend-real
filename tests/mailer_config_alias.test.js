@@ -582,6 +582,34 @@ test('getMailerStatus forces non-secure start on SMTP port 587 even if SMTP_SECU
   }
 });
 
+test('reporter OTP transport suppresses SMTP transcript debugging and raw provider error fields', async t => {
+  const settings = {
+    EMAIL_MODE: 'smtp', REPORTER_OTP_EMAIL_PROVIDER: 'smtp', REPORTER_OTP_SMTP_DEBUG: 'true',
+    REPORTER_OTP_SMTP_HOST: 'mail.example.invalid', REPORTER_OTP_SMTP_PORT: '587',
+    REPORTER_OTP_SMTP_USER: 'mailer@example.invalid', REPORTER_OTP_FROM_EMAIL: 'mailer@example.invalid',
+    REPORTER_OTP_SMTP_PASS: require('node:crypto').randomUUID(),
+  };
+  for (const [key, value] of Object.entries(settings)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  let captured, initialized = false;
+  t.mock.method(console, 'error', (label, data) => { if (label === '[EMAIL][verify-fail]') captured = JSON.parse(data); });
+  await withMockedNodemailer(config => {
+    initialized = true;
+    assert.notEqual(config.logger, true);
+    assert.notEqual(config.debug, true);
+    return { verify: async () => { throw Object.assign(new Error('synthetic diagnostic'), { command: 'synthetic detail' }); } };
+  }, async () => {
+    const { getTransporter, REPORTER_OTP_MAIL_SCOPE } = loadMailer();
+    getTransporter('smtp', { scope: REPORTER_OTP_MAIL_SCOPE });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(initialized);
+    assert.deepStrictEqual(Object.keys(captured).sort(), ['backendCode', 'message']);
+  });
+});
+
 test('reporter OTP scope can prefer Resend without changing the default SMTP mailer', () => {
   const previousEnv = {};
   for (const key of trackedKeys) previousEnv[key] = process.env[key];

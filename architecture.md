@@ -1155,6 +1155,99 @@ News. [communityDraftFromSubmission.js](./services/communityDraftFromSubmission.
 can create a linked News draft; submission approval is not itself public
 publication.
 
+Community Reporter approval commits the decision, the `linkedArticleId` and
+the first CMS source together. It requires a transaction-capable MongoDB
+deployment. The source points back through `communityReportId` and uses its
+own ID for `sourceArticleId` and its translation-group keys. Ordinary Community
+intake accepts an optional `originalLanguage` (`en`, `hi`, `gu`); neither the
+interface locale nor reporter preferences declare a story language. An
+undeclared source retains the existing English default. Editors still set
+the publication slug in the CMS; approval is not a Save Update or a publish.
+
+Another approval returns the proven CMS ID without saving the article or its
+editions. A retry may recover a uniquely proven interrupted link. A dangling
+pointer, unrelated public copy, conflicting owner or ambiguous group returns
+409; no migration, creator backfill, or adoption by slug is implied.
+`POST /api/admin/community-reporter/submissions/:id/publish-handoff` requires an
+existing approval and returns `articleId`, `created` and `handoff` (`draft_created`
+or `existing_article`). A Community decision that requests publication returns
+409 `USE_CANONICAL_PUBLISHER`. Only existing CMS mutation routes and permissions
+authorize a public transition.
+
+Reporter and Story Desk reads distinguish `reviewStatus` from `publicationStatus`.
+The latter is `not_published`, `draft`, `scheduled`, `published`, `unpublished`,
+`deleted` or `unverified`; these are derived response values, not new stored
+decision states. `isPublished` needs a proven submission-to-source link and
+at least one eligible native edition with its visible, owned public copy.
+The unit counted is the **submission**, not a translation. Approving a draft
+adds zero publications; unpublishing removes its links and count. Trashing a
+receipt is not a CMS unpublish or an editorial rejection.
+
+Use `publicUrl` and `editions[].publicUrl` only when supplied. These are reader
+API paths for proven editions, not Frontend page URLs. Hidden or uncertain
+stories have `publicUrl: null` and an empty `editions` list. In filters,
+`publicationStatus=not_published` means no verified public edition (including
+uncertain evidence); `publicationBreakdown.not_published` counts only that
+specific derived state. Reporter `summary.approved` and `summary.published`
+can overlap; do not add `breakdown.PUBLISHED` to the review buckets.
+
+Admin directory lookup does not substitute stored contact totals for current
+publication evidence. For a legacy contact without a mailbox, it counts the
+submissions assigned to that persisted contact ID. This is a directory count,
+not a grant of access to those submissions.
+
+Private reporter reads, updates and withdrawal use the immutable account binding in
+[reporterSubmissionAccess.js](./services/reporterSubmissionAccess.js). Both account fields
+are stamped from a verified session at intake. The mutable directory assignment, email,
+submitted form fields and historical `reporterAccountId` alone confer no access.
+Unowned public tips remain in the editorial queue. Historical records without this
+binding need separately approved evidence-based reconciliation; the legacy email-match
+utility is diagnostic only. Directory reassignment does not change a bound story's owner.
+Directory managers may correct a mailbox only on an unambiguously never-signed-in contact.
+An established account must use the reporter's verified email-change flow. Missing login
+history or conflicting identity evidence requires separate reconciliation, not a staff edit.
+Changing directory visibility is not a portal standing change.
+
+An authenticated working draft is private to its submitting account, **including
+against staff and Founder**. To create it, send `POST /api/reporter-portal/submissions`
+with `action: "draft"`, a stable UUID `Idempotency-Key` header, and a nonblank
+headline or story. Category may be omitted; when supplied it must be valid.
+The first save returns `201 {ok:true,created:true,item}`. Replaying the same
+original JSON with the same key and owner returns `200 {ok:true,created:false,item}`
+with the same `item.id` and current editable content. The key is not a credential.
+A different payload or a draft that has since been submitted returns `409`;
+do not replace a conflicting or uncertain save with a new POST. Other accounts
+can use the same key only for their own independent draft.
+
+Use `PATCH /api/reporter-portal/submissions/:id` to edit or finalize that
+specific owned record. A successful edit returns `200 {ok:true,item}` with the
+same ID. A malformed request returns `400`, an unowned/missing record `404`,
+and a conflicting or no-longer-editable record `409`. On an uncertain result,
+read the owned ID (or retry the identical first draft request); do not display
+confirmation without a matching receipt. A direct authenticated final POST, or
+a final PATCH (`action: "submit"`), requires headline, story, supported category
+and an explicit boolean `generalEthicsAccepted: true` on **that request**.
+The server records that declaration and its time, not other legal permissions.
+The first-draft key does not make a direct final POST idempotent; do not send
+the key with a direct final POST. Guest intake uses its separate existing writer.
+
+Queue, Story Desk, directory history, activity, rankings and received counts
+exclude unsubmitted drafts, including recognizable legacy drafts. A cached
+profile headline, story link, count or date is not evidence of editorial
+release. A valid final submission enters editorial intake with the same ID;
+neither a draft save nor a submission creates a CMS or public article. This
+owner-only working draft is distinct from a linked CMS draft created by
+editorial approval. Missing historical ownership is never inferred.
+
+Owner story DTOs exclude contact snapshots, technical data, risks and private notes.
+Profile contact information has its own authenticated endpoint. Only explicit
+`reporterFeedback` released by the Founder is readable on an owned story.
+`PATCH /api/admin/community-reporter/submissions/:id/reporter-feedback` accepts a
+nonempty string up to 2,000 characters or `null` to clear it, only for a decided,
+nontrashed Community submission. It does not repeat a decision or change a CMS article.
+Across the My Stories availability-setting aliases, existing reads are unchanged;
+only a persisted Founder can change the setting.
+
 The public-settings flow uses
 [PublicSiteSettings.js](./models/PublicSiteSettings.js) and
 [publicSiteSettingsController.js](./controllers/publicSiteSettingsController.js)

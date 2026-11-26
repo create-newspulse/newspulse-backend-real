@@ -500,6 +500,7 @@ const News = require(`${BASE}/models/News`);
 // Public /api/public/stories uses the root Article model; reuse it for admin stories.
 const Story = require('./models/Article');
 const { requireAdminAuth, requireAdminJwt, requireFounderOrAdmin } = require('./middleware/adminAuth');
+const { requireQueueAccess, requireQueueManagement } = require('./middleware/communityReporterAccess');
 const { optionalAdminAuth } = require('./middleware/optionalAdminAuth');
 const { seedFounderFromEnvIfNeeded } = require('./lib/founderSeed');
 let aiRoutes = null;
@@ -514,6 +515,7 @@ const { getEffectiveCommunityAccessState } = require('./services/communityAccess
 
 const { langMiddleware } = require('./middleware/lang');
 const { createRequestTimingMiddleware } = require('./lib/timingDiagnostics');
+const { createReporterRuntimeContract, prepareReporterRuntimeResponse } = require('./middleware/reporterRuntimeContract');
 
 const app = express();
 
@@ -522,6 +524,7 @@ const app = express();
 app.set('trust proxy', 1);
 
 app.use((req, res, next) => {
+  if (prepareReporterRuntimeResponse(req, res)) return next();
   res.setHeader('X-Newspulse-Env', _safeEnvLabel());
   res.setHeader('X-Newspulse-Db', _safeDbLabel());
   next();
@@ -883,6 +886,7 @@ app.use('/public-api/broadcast', _publicBroadcastCorsOverride);
 // Ensure OPTIONS preflight works for all routes.
 app.options('*', cors(corsOptions));
 app.use(shutdownAdmission());
+app.use(createReporterRuntimeContract());
 
 // Request logging for Broadcast Center (helps diagnose method/path mismatches like 405).
 app.use((req, res, next) => {
@@ -1917,7 +1921,7 @@ app.use('/api/community', communityRoutes);
 // Reporter portal: My Community Stories
 app.use('/api/community', communityStoriesRouter);
 // PUBLIC routes – must be before any /api auth-protected mounts
-app.get('/api/community-reporter/queue', require('./middleware/adminAuth').requireAdminModule('communityReporterQueue'), getCommunityReporterQueue);
+app.get('/api/community-reporter/queue', requireQueueAccess, getCommunityReporterQueue);
 app.use('/api/community-reporter', communityReporterRoutes);
 // Public alias to match frontend expectation
 app.use('/api/public/community-reporter', communityReporterRoutes);
@@ -2143,7 +2147,7 @@ app.use('/admin-api/api/admin/staff', adminStaffRouter);
 // Admin site settings (Founder-only)
 if (adminSiteSettingsHomeTopBarsRouter) app.use('/api/admin', adminSiteSettingsHomeTopBarsRouter);
 // Alias for admin analytics screen expecting /community/reporters at root
-app.get('/community/reporters', requireAdminAuth, getCommunityReporterAnalytics);
+app.get('/community/reporters', requireQueueAccess, getCommunityReporterAnalytics);
 // Mount dashboard stats router
 // /api -> /api/stats, /api/dashboard-stats
 app.use('/api', dashboardStatsRouter);
@@ -2289,7 +2293,7 @@ app.use('/api/alerts', alertsRouter);
 app.use('/api/dashboard', adminThreatRouter);
 app.use('/api/admin', adminThreatRouter);
 // Explicit alias to ensure GET /api/admin/community-reporter/queue returns 200 with auth
-app.get('/api/admin/community-reporter/queue', require('./middleware/adminAuth').requireAdminModule('communityReporterQueue'), async (req, res) => {
+app.get('/api/admin/community-reporter/queue', requireQueueAccess, async (req, res) => {
   try {
     const result = await getCommunityReporterQueue(req, {
       status: (code) => ({ json: (payload) => ({ code, payload }) }),
@@ -2336,7 +2340,7 @@ for (const p of [
   '/admin-api/api/admin/community/contributors',
   '/admin/community/contributors',
 ]) {
-  app.get(p, require('./middleware/adminAuth').requireAdminModule('communityReporterQueue'), getReporterDirectory);
+  app.get(p, requireQueueAccess, getReporterDirectory);
 }
 // Public website settings (safe keys only)
 async function _publicSettingsNoAuth(_req, res) {
@@ -2389,33 +2393,33 @@ if (adminWorkflowLegacyRouter) {
 // (stats and dashboard-stats are now served by routes/dashboardStats.js mounted under /api and /admin-api)
 
 // Aliases and fallbacks
-app.get('/admin/community/journalist-applications', requireAdminAuth, (req, res, next) => {
+app.get('/admin/community/journalist-applications', requireQueueAccess, (req, res, next) => {
   try { req.url = '/journalist-applications'; return communityAdminContactsRoutes(req, res, next); } catch (e) {
     console.error('[nested][ALIAS][journalist-applications] delegate failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load journalist applications' });
   }
 });
 // Legacy path aliases expected by admin panel
-app.get('/community/stats', requireAdminAuth, (req, res, next) => {
+app.get('/community/stats', requireQueueAccess, (req, res, next) => {
   try { req.url = '/community/stats'; return adminRoutes(req, res, next); } catch (e) {
     console.error('[alias][community/stats] delegate failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load community stats' });
   }
 });
-app.get('/reporters', requireAdminAuth, (req, res, next) => {
+app.get('/reporters', requireQueueAccess, (req, res, next) => {
   try { req.url = '/reporters'; return adminRoutes(req, res, next); } catch (e) {
     console.error('[alias][reporters] delegate failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load reporters' });
   }
 });
 // Admin panel expects /api/admin/community/reporters; delegate to routes/admin.js /reporters
-app.get('/api/admin/community/reporters', requireAdminAuth, (req, res, next) => {
+app.get('/api/admin/community/reporters', requireQueueAccess, (req, res, next) => {
   try { req.url = '/reporters'; return adminRoutes(req, res, next); } catch (e) {
     console.error('[alias][api/admin/community/reporters] delegate failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load reporter directory' });
   }
 });
-app.get('/community/submissions', requireAdminAuth, (req, res, next) => {
+app.get('/community/submissions', requireQueueAccess, (req, res, next) => {
   try {
     // delegate to admin community-reporter submissions
     req.url = '/submissions';
@@ -2578,14 +2582,6 @@ function _resolveSubmissionLocation(d) {
   return { city: null, district: null, state: null, country: null };
 }
 
-function _pickSlugFromDoc(doc, langCode) {
-  if (!doc) return '';
-  const lang = _normalizeLangCode(langCode);
-  const slugs = doc.slugs && typeof doc.slugs === 'object' ? doc.slugs : null;
-  const byLang = (lang && slugs && typeof slugs[lang] === 'string') ? slugs[lang] : '';
-  return _firstNonEmptyString(byLang, doc.slug);
-}
-
 function _idToString(v) {
   if (!v) return null;
   if (typeof v === 'string') return v;
@@ -2693,19 +2689,6 @@ function _inferCategoryFallback(d) {
   return null;
 }
 
-function _slugsByLocaleFromDoc(doc) {
-  if (!doc) return null;
-  const en = _pickSlugFromDoc(doc, 'en') || '';
-  const hi = _pickSlugFromDoc(doc, 'hi') || '';
-  const gu = _pickSlugFromDoc(doc, 'gu') || '';
-  if (!en && !hi && !gu) return null;
-  return {
-    en: en || null,
-    hi: hi || null,
-    gu: gu || null,
-  };
-}
-
 function _submissionLanguage(d) {
   const linkedNews = _linkedNewsDoc(d);
   const linkedPublicArticle = _linkedPublicArticleDoc(d);
@@ -2743,54 +2726,55 @@ function _submissionReporterEmail(d) {
   return _firstNonEmptyString(fromDirectory, d?.contact?.email, d?.reporterEmail, d?.email) || null;
 }
 
-function _submissionPublicationStatus(d) {
-  const s = String(d?.status || '').trim().toLowerCase();
-  const hasLinkedArticle = !!(d?.linkedArticleId || d?.articleId || d?.articleSlug);
-  if (hasLinkedArticle) return 'published';
-  if (['approved', 'published'].includes(s)) return 'approved';
-  if (['rejected', 'trash', 'deleted'].includes(s)) return 'rejected';
-  if (['withdrawn'].includes(s)) return 'withdrawn';
-  return 'pending';
-}
-
-function _isNewsDocPubliclyVisible(newsDoc, now = new Date()) {
-  if (!newsDoc) return false;
-  const nowDt = now instanceof Date ? now : new Date(now);
-  const status = String(newsDoc.status || '').trim().toLowerCase();
-  if (status !== 'published') return false;
-
-  const deletedAt = newsDoc.deletedAt ?? null;
-  if (deletedAt) return false;
-
-  if (newsDoc.locked === true) return false;
-  const embargoUntil = newsDoc.embargoUntil ?? null;
-  if (embargoUntil instanceof Date && embargoUntil.getTime() > nowDt.getTime()) return false;
-
-  const publishAt = newsDoc.publishAt ?? null;
-  if (publishAt instanceof Date && publishAt.getTime() > nowDt.getTime()) return false;
-
-  // Some docs store these under workflow.*
-  if (newsDoc.workflow && typeof newsDoc.workflow === 'object') {
-    if (newsDoc.workflow.locked === true) return false;
-    const wEmbargo = newsDoc.workflow.embargoUntil ?? null;
-    if (wEmbargo instanceof Date && wEmbargo.getTime() > nowDt.getTime()) return false;
+async function loadStoryDeskPage(filter, skip, limit, liveFilter) {
+  const { resolveCommunityStoryPublications } = require('./services/communityStoryPublication');
+  const byNewest = { createdAt: -1, _id: -1 };
+  const keepMissingId = (doc, id) => doc || id;
+  const fields = query => query
+    .populate({ path: 'reporterId', select: 'fullName email phoneFull cityTownVillage districtName stateName stateCode country' })
+    .populate({ path: 'linkedArticleId', select: 'category primaryCategory section topic storyType lang language originalLang status geo location', transform: keepMissingId })
+    .populate({ path: 'articleId', select: 'category language originalLang status sourceNewsId geo state district city', transform: keepMissingId })
+    .lean();
+  if (!liveFilter) {
+    const [docs, total] = await Promise.all([
+      fields(CommunitySubmission.find(filter).sort(byNewest).skip(skip).limit(limit)),
+      CommunitySubmission.countDocuments(filter),
+    ]);
+    return { docs, total, facts: await resolveCommunityStoryPublications(docs) };
   }
 
-  return true;
-}
-
-function _isPublicArticleDocPubliclyVisible(articleDoc, now = new Date()) {
-  if (!articleDoc) return false;
-  const nowDt = now instanceof Date ? now : new Date(now);
-  const status = String(articleDoc.status || '').trim().toLowerCase();
-  if (status !== 'published') return false;
-  const publishedAt = articleDoc.publishedAt ?? null;
-  if (publishedAt instanceof Date && publishedAt.getTime() > nowDt.getTime()) return false;
-  return true;
+  // Apply the live filter before pagination. A submission's stored decision cannot answer it.
+  const cursor = CommunitySubmission.find(filter)
+    .select('_id status isDeleted linkedArticleId articleId articleSlug linkedArticleSlug publishedAt desk intakeSource submissionType sourceType originalLanguage')
+    .sort(byNewest).lean().cursor();
+  const facts = new Map(), ids = [];
+  let total = 0;
+  const consume = async batch => {
+    const result = await resolveCommunityStoryPublications(batch);
+    for (const d of batch) {
+      const id = String(d._id), fact = result.get(id);
+      if (!(liveFilter === 'not_published' ? !fact.isPublished : liveFilter === fact.publicationStatus)) continue;
+      if (total++ < skip || ids.length >= limit) continue;
+      ids.push(d._id);
+      facts.set(id, fact);
+    }
+  };
+  let batch = [];
+  try {
+    for await (const d of cursor) {
+      batch.push(d);
+      if (batch.length === 100) { await consume(batch); batch = []; }
+    }
+    if (batch.length) await consume(batch);
+  } finally { await cursor.close(); }
+  const docs = ids.length ? await fields(CommunitySubmission.find({ ...filter, _id: { $in: ids } }).sort(byNewest)) : [];
+  return { docs, total, facts };
 }
 
 async function _adminMyStoriesHandler(req, res) {
   try {
+    const { communityReviewQueryLabels } = require('./services/communitySubmissionWorkflow');
+    const { getCommunityReviewStatus } = require('./services/communityStoryPublication');
     const q = req.query || {};
     const actorRole = String(req?.admin?.role || '').trim().toLowerCase();
     const actorIsPrivileged = actorRole === 'admin' || actorRole === 'founder';
@@ -2820,29 +2804,29 @@ async function _adminMyStoriesHandler(req, res) {
     // Status filter (submission workflow status)
     const statusNorm = String(status || '').trim().toLowerCase();
     const wantsDeleted = _parseBoolLoose(q.deleted || q.includeDeleted || q.showDeleted) || statusNorm === 'deleted' || statusNorm === 'trash';
-    filter.isDeleted = wantsDeleted ? true : { $ne: true };
+    const deletedLabels = ['deleted', 'DELETED', 'trash', 'TRASH'];
+    if (wantsDeleted) filter.$and = [{ $or: [{ isDeleted: true }, { status: { $in: deletedLabels } }] }];
+    else { filter.isDeleted = { $ne: true }; filter.$and = [{ status: { $nin: deletedLabels } }]; }
 
     if (statusNorm && statusNorm !== 'all') {
       const variants = {
-        pending: ['pending', 'under_review', 'new', 'PENDING_FOUNDER', 'PENDING', 'NEW', 'UNDER_REVIEW'],
-        approved: ['approved', 'APPROVED', 'published', 'PUBLISHED'],
-        rejected: ['rejected', 'REJECTED', 'trash', 'TRASH', 'deleted', 'DELETED'],
+        pending: communityReviewQueryLabels('pending'),
+        approved: communityReviewQueryLabels('approved'),
+        rejected: communityReviewQueryLabels('rejected'),
         deleted: ['deleted', 'DELETED', 'trash', 'TRASH'],
         withdrawn: ['withdrawn', 'WITHDRAWN'],
       };
       const v = variants[statusNorm] || [statusNorm];
-      filter.status = { $in: v };
+      if (!['deleted', 'trash', 'published'].includes(statusNorm)) filter.status = { $in: v };
     }
 
-    // PublicationStatus is a UI concept; for now, map to a safe subset if provided.
-    // Unsupported values are ignored.
     const pubNorm = String(publicationStatus || '').trim().toLowerCase();
-    if (pubNorm === 'published') {
-      filter.status = { $in: ['approved', 'APPROVED', 'published', 'PUBLISHED'] };
-    } else if (pubNorm === 'pending') {
-      filter.status = { $in: ['pending', 'under_review', 'new', 'PENDING_FOUNDER', 'PENDING', 'NEW', 'UNDER_REVIEW'] };
+    const liveFilter = ['published', 'not_published', 'draft', 'scheduled', 'unpublished', 'deleted', 'unverified'].includes(pubNorm)
+      ? pubNorm : (statusNorm === 'published' ? 'published' : null);
+    if (pubNorm === 'pending') {
+      filter.$and.push({ status: { $in: ['pending', 'under_review', 'new', 'PENDING_FOUNDER', 'PENDING', 'NEW', 'UNDER_REVIEW'] } });
     } else if (pubNorm === 'rejected') {
-      filter.status = { $in: ['rejected', 'REJECTED'] };
+      filter.$and.push({ status: { $in: ['rejected', 'REJECTED'] } });
     }
 
     // Search: treat as plain text (escape regex metacharacters)
@@ -2888,59 +2872,7 @@ async function _adminMyStoriesHandler(req, res) {
       filter.createdAt = range;
     }
 
-    const query = CommunitySubmission.find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate({ path: 'reporterId', select: 'fullName email phoneFull cityTownVillage districtName stateName stateCode country' })
-      .populate({ path: 'linkedArticleId', select: 'slug slugs category primaryCategory section topic storyType lang language originalLang geo location' })
-      .populate({ path: 'articleId', select: 'slug slugs category primaryCategory section topic storyType language originalLang status publishedAt sourceNewsId geo state district city' })
-      .lean();
-
-    const [docs, total] = await Promise.all([
-      query,
-      CommunitySubmission.countDocuments(filter),
-    ]);
-
-    // If a submission links to a CMS News doc (linkedArticleId) but does not have a populated
-    // public Article copy (articleId), resolve the public copy via Article.sourceNewsId.
-    // This keeps Published state accurate for the Community Story Desk.
-    const linkedNewsIds = Array.from(new Set((docs || [])
-      .map((d) => _idToString(d?.linkedArticleId))
-      .filter(Boolean)));
-
-    let publicCopyBySourceNewsId = new Map();
-    const mongoConnected = !!(mongoose && mongoose.connection && mongoose.connection.readyState === 1);
-    if (linkedNewsIds.length && Story && mongoConnected) {
-      try {
-        const publicCopies = await Story.find({
-          sourceNewsId: { $in: linkedNewsIds },
-          status: 'published',
-        })
-          .select('_id sourceNewsId status publishedAt slug slugs category language originalLang')
-          .lean();
-
-        publicCopyBySourceNewsId = new Map(
-          (publicCopies || [])
-            .filter((a) => a && a.sourceNewsId)
-            .map((a) => [String(a.sourceNewsId), a])
-        );
-      } catch (e) {
-        // Non-fatal: we can still compute published state from linked News fields.
-        console.warn('[ADMIN][my-stories] public copy lookup failed', e?.message || e);
-      }
-
-      // Attach for later mapping convenience.
-      for (const d of (docs || [])) {
-        try {
-          const id = _idToString(d?.linkedArticleId);
-          if (!id) continue;
-          if (d.articleId) continue;
-          const pc = publicCopyBySourceNewsId.get(String(id)) || null;
-          if (pc) d.__publicCopy = pc;
-        } catch (_) {}
-      }
-    }
+    const { docs, total, facts } = await loadStoryDeskPage(filter, skip, limit, liveFilter);
 
     const items = (docs || []).map((d) => {
       const reporterNameOut = _submissionReporterName(d);
@@ -2956,31 +2888,9 @@ async function _adminMyStoriesHandler(req, res) {
       const linkedNews = _linkedNewsDoc(d);
       const linkedPublicArticle = _linkedPublicArticleDoc(d);
 
-      const publicArticleId = _idToString(linkedPublicArticle?._id || d.articleId);
+      const evidence = facts.get(String(d._id));
+      const publicArticleId = evidence.publicArticleId || null;
       const sourceIdOut = linkedNewsId || publicArticleId || null;
-
-      const now = new Date();
-      const newsIsPublished = _isNewsDocPubliclyVisible(linkedNews, now);
-      const publicArticleIsPublished = _isPublicArticleDocPubliclyVisible(linkedPublicArticle, now);
-      const isPublishedOut = !!(newsIsPublished || publicArticleIsPublished);
-      const publishedAtOut = (linkedPublicArticle?.publishedAt || linkedNews?.publishedAt || null);
-
-      // Prefer the public Article slug for publicUrl/actions (it must match the public route).
-      // Fall back to submission-stored slug and finally the CMS News slug.
-      const slugOut = _firstNonEmptyString(
-        _pickSlugFromDoc(linkedPublicArticle, languageOut),
-        d.articleSlug,
-        _pickSlugFromDoc(linkedNews, languageOut),
-      ) || null;
-
-      const publicSlugsOut = _slugsByLocaleFromDoc(linkedPublicArticle);
-      const cmsSlugsOut = _slugsByLocaleFromDoc(linkedNews);
-      const slugsOut = publicSlugsOut || cmsSlugsOut || null;
-
-      const host = req.get('host');
-      const envBase = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
-      const base = envBase || `${req.protocol}://${host}`;
-      const publicUrlOut = slugOut ? `${base}/stories/${encodeURIComponent(slugOut)}` : null;
 
       // Admin URLs are best-effort; stable IDs are always returned.
       const adminNewsApiUrl = linkedNewsId ? `/api/admin/news/${encodeURIComponent(linkedNewsId)}` : null;
@@ -2998,7 +2908,7 @@ async function _adminMyStoriesHandler(req, res) {
       const canPermanentDeleteOut = actorIsPrivileged && isDeletedOut;
 
       const linkedNewsStatusOut = linkedNews ? (linkedNews.status || null) : null;
-      const linkedPublicArticleStatusOut = linkedPublicArticle ? (linkedPublicArticle.status || null) : null;
+      const linkedPublicArticleStatusOut = evidence.isPublished ? 'published' : linkedPublicArticle?.status || null;
       const linkedArticleStatusOut = linkedPublicArticleStatusOut || linkedNewsStatusOut || null;
 
       return {
@@ -3018,23 +2928,24 @@ async function _adminMyStoriesHandler(req, res) {
 
         status: d.status || 'pending',
         // publicationStatus is the live/public state (separate from review status)
-        publicationStatus: isPublishedOut ? 'published' : 'not_published',
-        isPublished: isPublishedOut,
-        published: isPublishedOut,
-        publishedAt: publishedAtOut,
+        reviewStatus: getCommunityReviewStatus(d),
+        publicationStatus: evidence.publicationStatus,
+        isPublished: evidence.isPublished,
+        published: evidence.isPublished,
+        publishedAt: evidence.publishedAt || null,
         language: languageOut,
         category: categoryOut,
 
         // Linked editorial/public story metadata (best-effort)
         linkedArticleId: linkedNewsId,
         articleId: publicArticleId,
-        articleSlug: d.articleSlug || null,
+        articleSlug: evidence.publicSlug || null,
         linkedArticleStatus: linkedArticleStatusOut,
         linkedNewsStatus: linkedNewsStatusOut,
         linkedPublicArticleStatus: linkedPublicArticleStatusOut,
-        slug: slugOut,
-        slugs: slugsOut,
-        publicUrl: publicUrlOut,
+        slug: evidence.publicSlug || null,
+        slugs: evidence.publicSlugs || null,
+        publicUrl: evidence.publicUrl,
         adminNewsApiUrl,
         adminArticleApiUrl,
 
@@ -3077,7 +2988,7 @@ async function _adminMyStoriesHandler(req, res) {
 }
 
 for (const p of ['/api/admin/community/my-stories', '/admin-api/admin/community/my-stories', '/admin-api/api/admin/community/my-stories', '/admin/community/my-stories']) {
-  app.get(p, requireAdminAuth, _adminMyStoriesHandler);
+  app.get(p, requireQueueAccess, _adminMyStoriesHandler);
 }
 
 // Community Story Desk actions
@@ -3088,30 +2999,30 @@ for (const p of ['/api/admin/community/my-stories', '/admin-api/admin/community/
 // Note: we also keep method/path aliases for older frontends.
 
 for (const p of ['/api/admin/community/my-stories/:storyId/delete', '/admin-api/admin/community/my-stories/:storyId/delete', '/admin-api/api/admin/community/my-stories/:storyId/delete', '/admin/community/my-stories/:storyId/delete']) {
-  app.post(p, requireAdminAuth, deleteCommunityReporterStory);
-  app.patch(p, requireAdminAuth, deleteCommunityReporterStory);
+  app.post(p, requireQueueManagement, deleteCommunityReporterStory);
+  app.patch(p, requireQueueManagement, deleteCommunityReporterStory);
 }
 
 // Aliases: soft delete (some clients used DELETE on the base :storyId route)
 for (const p of ['/api/admin/community/my-stories/:storyId', '/admin-api/admin/community/my-stories/:storyId', '/admin-api/api/admin/community/my-stories/:storyId', '/admin/community/my-stories/:storyId']) {
-  app.delete(p, requireAdminAuth, deleteCommunityReporterStory);
+  app.delete(p, requireQueueManagement, deleteCommunityReporterStory);
 }
 for (const p of ['/api/admin/community/my-stories/:storyId/restore', '/admin-api/admin/community/my-stories/:storyId/restore', '/admin-api/api/admin/community/my-stories/:storyId/restore', '/admin/community/my-stories/:storyId/restore']) {
-  app.post(p, requireAdminAuth, restoreCommunityReporterStory);
-  app.patch(p, requireAdminAuth, restoreCommunityReporterStory);
+  app.post(p, requireQueueManagement, restoreCommunityReporterStory);
+  app.patch(p, requireQueueManagement, restoreCommunityReporterStory);
 }
 for (const p of ['/api/admin/community/my-stories/:storyId/permanent', '/admin-api/admin/community/my-stories/:storyId/permanent', '/admin-api/api/admin/community/my-stories/:storyId/permanent', '/admin/community/my-stories/:storyId/permanent']) {
-  app.delete(p, requireAdminAuth, permanentDeleteCommunityReporterStory);
+  app.delete(p, requireQueueManagement, permanentDeleteCommunityReporterStory);
 }
 for (const p of ['/api/admin/community/my-stories/:storyId/permanent-delete', '/admin-api/admin/community/my-stories/:storyId/permanent-delete', '/admin-api/api/admin/community/my-stories/:storyId/permanent-delete', '/admin/community/my-stories/:storyId/permanent-delete']) {
-  app.post(p, requireAdminAuth, permanentDeleteCommunityReporterStory);
+  app.post(p, requireQueueManagement, permanentDeleteCommunityReporterStory);
 }
 
 // Legacy Community Story Desk aliases (older frontends)
 // - Some builds call /admin-api/community/stories/:id/* instead of /admin-api/admin/community-reporter/stories/:id/*
 for (const p of ['/api/admin/community/stories/:id/withdraw', '/admin-api/community/stories/:id/withdraw', '/admin/community/stories/:id/withdraw']) {
-  app.post(p, requireAdminAuth, withdrawCommunityReporterStory);
-  app.patch(p, requireAdminAuth, withdrawCommunityReporterStory);
+  app.post(p, requireQueueManagement, withdrawCommunityReporterStory);
+  app.patch(p, requireQueueManagement, withdrawCommunityReporterStory);
 }
 
 function _adminMeResponse(req, res) {

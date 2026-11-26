@@ -64,13 +64,16 @@ test('upsertReporterContact sets reporterKey from normalized email', async () =>
     email: 'newspulse.team@gmail.com',
     $or: [{ emailLower: 'newspulse.team@gmail.com' }, { email: 'newspulse.team@gmail.com' }],
   });
-  assert.strictEqual(capturedUpdate.$set.emailLower, 'newspulse.team@gmail.com');
-  assert.strictEqual(capturedUpdate.$set.reporterKey, 'newspulse.team@gmail.com');
+  assert.strictEqual(capturedUpdate.$setOnInsert.emailLower, 'newspulse.team@gmail.com');
+  assert.strictEqual(capturedUpdate.$setOnInsert.reporterKey, 'newspulse.team@gmail.com');
+  assert.strictEqual(capturedUpdate.$set.emailLower, undefined);
+  assert.strictEqual(capturedUpdate.$set.reporterKey, undefined);
   assert.strictEqual(capturedUpdate.$setOnInsert.email, 'newspulse.team@gmail.com');
   assert.strictEqual(capturedUpdate.$setOnInsert.directoryStatus, 'active');
 });
 
-test('upsertReporterContactFromSubmission uses normalized submission email for reporterKey-safe upsert', async () => {
+test('upsertReporterContactFromSubmission uses normalized submission email for reporterKey-safe upsert', async t => {
+  t.mock.method(require('../services/communityPublicationCounts'), 'countPublishedSubmissions', async () => 0);
   ReporterContact.findOneAndUpdate = async (_filter, _update) => ({
     _id: '507f191e810c19729de860ab',
     email: 'newspulse.team@gmail.com',
@@ -150,8 +153,8 @@ test('upsertReporterContact maps richer community reporter fields without blank 
   assert.strictEqual(capturedUpdate.$set.coverageScope, 'regional');
   assert.strictEqual(capturedUpdate.$set.primaryBeat, 'civic');
   assert.strictEqual(capturedUpdate.$set.organisationName, 'News Guild');
-  assert.strictEqual(capturedUpdate.$set.portalAccessEnabled, true);
-  assert.strictEqual(capturedUpdate.$set.portalAuthVersion, 4);
+  assert.strictEqual(capturedUpdate.$set.portalAccessEnabled, undefined);
+  assert.strictEqual(capturedUpdate.$set.portalAuthVersion, undefined);
 });
 
 test('upsertReporterContact preserves existing removed directory state during rebuild-style updates', async () => {

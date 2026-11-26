@@ -11,11 +11,11 @@ const CommunitySubmission = require('../models/CommunitySubmission');
 const YouthPulseSubmission = require('../models/YouthPulseSubmission');
 const { buildArticleCreatorFields, hasArticleCreatorInput } = require('../lib/articleCreator');
 const { installEditorialFixture, seedGroup } = require('./helpers/editorialLifecycleFixture');
+const { installCommunityHandoff } = require('./helpers/communityHandoffFixture');
 const { createYouthPulseDraft } = require('../services/youthPulseSubmission.service');
 const { generateArticleTranslations, sourceHashForDoc } = require('../services/articleTranslationGeneration.service');
 const { publishCanonicalArticle } = require('../services/articlePublishing.service');
 const googleTranslation = require('../services/googleTranslationService');
-const reporterIdentity = require('../services/reporterIdentityResolution.service');
 const { serializePublicArticle } = require('../services/publicArticleSerializer.service');
 
 const OWNER_ID = '507f1f77bcf86cd799439071';
@@ -76,12 +76,15 @@ function submission(overrides = {}) {
   };
 }
 
-function enableCommunityCreation(context) {
-  // Exercise the real handoff branch without removing the database/network isolation or model mocks.
-  const previous = process.env.NODE_ENV;
-  process.env.NODE_ENV = 'development';
-  context.after(() => { process.env.NODE_ENV = previous; });
-  context.mock.method(reporterIdentity, 'resolveAndAttachForSubmission', async () => ({ profileId: null }));
+function installCommunity(context) {
+  const state = install(context, { moduleAccessStates: { manageNews: 'enabled', communityReporterQueue: 'enabled' } });
+  const db = mongoose.connection.db;
+  mongoose.connection.db = {};
+  context.after(() => { mongoose.connection.db = db; });
+  context.mock.method(SiteSettings, 'findOne', async () => ({
+    adminModulePolicy: { modulePolicies: { communityReporterQueue: 'available' }, version: 1 },
+  }));
+  return state;
 }
 
 function seedSource(state) {
@@ -285,11 +288,9 @@ for (const base of ['/api/news', '/api/api/news']) {
 for (const base of COMMUNITY_PREFIXES) {
   for (const action of ['approve', 'decision', 'publish-handoff']) {
     test(`Community ${base} ${action} stamps only a newly created draft's authenticated creator`, async context => {
-      const state = install(context);
-      storeConstructedNews(context, state);
-      enableCommunityCreation(context);
+      const state = installCommunity(context);
       const source = submission();
-      context.mock.method(CommunitySubmission, 'findById', async () => source);
+      installCommunityHandoff(context, state, source);
       const response = await state.request('post', `${base}/submissions/${SUBMISSION_ID}/${action}`, {
         decision: 'approve', createdByUserId: OTHER_ID,
       }, 'editor');
@@ -322,7 +323,7 @@ const YOUTH_PATHS = [
 for (const [index, path] of YOUTH_PATHS.entries()) {
   test(`Youth Pulse ${path} records the handoff creator without changing attribution or repeat handling`, async context => {
     const language = ['en', 'hi', 'gu'][index % 3];
-    const state = install(context);
+    const state = installCommunity(context);
     storeConstructedNews(context, state);
     const source = submission({ sourceType: 'youth_pulse', status: 'approved', originalLanguage: language });
     context.mock.method(CommunitySubmission, 'findById', async () => null);
@@ -344,11 +345,11 @@ for (const [index, path] of YOUTH_PATHS.entries()) {
 }
 
 test('existing Community and Youth drafts without creator metadata remain unknown after handoff', async context => {
-  const state = install(context);
-  enableCommunityCreation(context);
+  const state = installCommunity(context);
   const { ids } = seedGroup(state, { status: 'draft', copies: false });
   const community = submission({ linkedArticleId: ids[0] });
-  context.mock.method(CommunitySubmission, 'findById', async () => community);
+  Object.assign(state.rows.News[0], { communityReportId: SUBMISSION_ID, source: 'community' });
+  installCommunityHandoff(context, state, community);
   const response = await state.request('post', `/api/admin/community-reporter/submissions/${SUBMISSION_ID}/approve`, {}, 'editor');
   assert.equal(response.status, 200, response.text);
   const youth = submission({ sourceType: 'youth_pulse', status: 'approved', linkedDraftId: ids[1] });

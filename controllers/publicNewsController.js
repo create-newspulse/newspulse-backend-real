@@ -21,6 +21,8 @@ const { publicCopyCandidates } = require('../services/syncPublicArticleFromNews.
 const {
   findArticleSlugMatches, resolveCanonicalArticleSlug, assertSameArticleStory, ambiguousArticleSlug,
 } = require('../services/articleSlugResolution.service');
+const { getStoryKeys } = require('../services/articleSlugUniqueness.service');
+const { SUPPORTED_LANGS, resolveRowLang, resolvePersistedTranslationSourceId } = require('../services/translationGroupStatus');
 const { buildPublicCategoryFilter, getCanonicalPublicCategoryKey, getPublicCategoryMatchValues } = require('../lib/categories');
 const { buildYouthPulseTrackFilter, normalizeTrackValue } = require('../services/communitySubmissionWorkflow');
 const { detectSlugLocale, pickLocalizedArticleSlug } = require('../lib/slug');
@@ -140,48 +142,6 @@ function getRequestedLang(req) {
     normalizeLanguage(req.lang) ||
     null
   );
-}
-
-function applyLangFilter(filter, lang) {
-  if (!lang) return;
-  const lower = String(lang).trim().toLowerCase();
-  const upper = lower.toUpperCase();
-  if (lang === 'gu') {
-    // Safety net for historical/mislabeled data: include clearly-Gujarati content even if lang fields are wrong.
-    // Use a small threshold (12 Gujarati-block chars) to avoid flipping for a single borrowed word.
-    const likelyGujaratiRx = new RegExp('(?:.*[\\u0A80-\\u0AFF]){12}');
-    const likelyGujaratiTextClause = {
-      $or: [
-        { title: { $regex: likelyGujaratiRx } },
-        { description: { $regex: likelyGujaratiRx } },
-        { summary: { $regex: likelyGujaratiRx } },
-        { content: { $regex: likelyGujaratiRx } },
-      ],
-    };
-
-    filter.$and.push({
-      $or: [
-        { lang: { $in: [lower, upper] } },
-        { language: { $in: [lower, upper] } },
-        // Default-to-gu ONLY when neither field provides a language.
-        {
-          $and: [
-            { $or: [{ lang: null }, { lang: { $exists: false } }] },
-            { $or: [{ language: null }, { language: { $exists: false } }] },
-          ],
-        },
-        // If a doc was saved as lang=en/hi but the body is clearly Gujarati, include it in Gujarati feed.
-        {
-          $and: [
-            { $or: [{ lang: { $in: ['en', 'EN', 'hi', 'HI'] } }, { language: { $in: ['en', 'EN', 'hi', 'HI'] } }] },
-            likelyGujaratiTextClause,
-          ],
-        },
-      ],
-    });
-  } else {
-    filter.$and.push({ $or: [{ lang: { $in: [lower, upper] } }, { language: { $in: [lower, upper] } }] });
-  }
 }
 
 function buildExactStoredLangMatch(lang) {
@@ -1715,33 +1675,61 @@ async function listPublicBreakingNews(req, res) {
   return listPublicNews(req, res);
 }
 
+async function findPublishedKeyedEdition(translationKey, requestedLang) {
+  const filter = buildPublicPublishedFilter({});
+  filter.$and.push({ $or: [{ translationKey }, { translationGroupId: translationKey }] });
+  // Check the other visible editions too: a locale predicate alone can conceal a colliding story.
+  filter.$and.push({ $or: SUPPORTED_LANGS.map(buildExactStoredLangMatch) });
+  // News schema setters would cast both 'GU' and 'gu' to 'gu' on a model query.
+  // Read persisted values with the same explicit public projection and visibility filter.
+  const projection = Object.fromEntries(PUBLIC_SELECT.split(' ').map(field => [field, 1]));
+  const rows = await News.collection.find(filter, {
+    projection: { ...projection, sourceArticleId: 1, 'translationMeta.sourceArticleId': 1, 'translationMeta.targetLanguage': 1 },
+    limit: SUPPORTED_LANGS.length + 1,
+  }).toArray();
+  if (rows.length > SUPPORTED_LANGS.length) throw ambiguousArticleSlug();
+  await assertSameArticleStory(rows);
+  const byLang = new Map();
+  for (const row of rows) {
+    const lang = resolveRowLang(row);
+    if (!lang || byLang.has(lang)) throw ambiguousArticleSlug();
+    byLang.set(lang, row);
+  }
+  const declaredRoot = rows.map(resolvePersistedTranslationSourceId).find(Boolean);
+  const row = requestedLang ? byLang.get(requestedLang) : rows.find(item => String(item._id) === declaredRoot)
+    || rows.sort((a, b) => String(a._id).localeCompare(String(b._id)))[0];
+  if (!row) return null;
+
+  // A published child may have a nonpublic source. Read identity only, never its content.
+  const rootId = resolvePersistedTranslationSourceId(row);
+  if (rootId && !rows.some(item => String(item._id) === rootId)) {
+    const source = await News.findById(rootId).select('_id translationKey translationGroupId sourceArticleId translationMeta.sourceArticleId').lean();
+    if (!source) throw ambiguousArticleSlug();
+    await assertSameArticleStory([row, source]);
+  }
+  const { sourceArticleId, translationMeta, ...publicEdition } = row;
+  const lang = resolveRowLang(row);
+  return { ...publicEdition, language: lang, lang };
+}
+
 // GET /api/public/news/translation?translationKey=...&lang=...
 async function getPublicNewsByTranslationKey(req, res) {
   try {
     res.set('Cache-Control', 'no-store');
 
-    const translationKey = String(req.query.translationKey || '').trim();
+    const [translationKey] = getStoryKeys({ translationKey: req.query.translationKey });
     if (!translationKey) return res.status(400).json({ message: 'Missing translationKey' });
+
+    const localeInputs = [req.query.lang, req.query.language, req.headers['x-lang'], req.headers['x-language']]
+      .filter(value => value !== undefined);
+    const requestedLang = localeInputs.every(value => typeof value === 'string') ? getRequestedLang(req) : null;
+    if (localeInputs.length && !requestedLang) return res.status(400).json({ message: 'Unsupported language' });
 
     if (!isDbReady()) {
       return res.status(503).json({ ok: false, code: 'NEWS_UNAVAILABLE', message: FAITH_UNAVAILABLE_MESSAGE });
     }
 
-    const requestedLang = getRequestedLang(req);
-    const base = buildPublicPublishedFilter({});
-    base.$and.push({ $or: [{ translationKey }, { translationGroupId: translationKey }] });
-
-    const filter = { ...base, $and: [...(base.$and || [])] };
-    if (requestedLang) applyLangFilter(filter, requestedLang);
-
-    let doc = await News.findOne(filter).select(PUBLIC_SELECT).lean();
-    if (!doc && !requestedLang) {
-      // Default: try Gujarati if not specified.
-      const fallback = { ...base, $and: [...(base.$and || [])] };
-      applyLangFilter(fallback, 'gu');
-      doc = await News.findOne(fallback).select(PUBLIC_SELECT).lean();
-    }
-
+    const doc = await findPublishedKeyedEdition(translationKey, requestedLang);
     if (!doc) return res.status(404).json({ message: 'Not found' });
 
     const out = withCoverImageUrl(doc);

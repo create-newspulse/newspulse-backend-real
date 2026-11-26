@@ -28,6 +28,7 @@ const {
   requireAdminAuth,
   requireFounderAuth,
 } = require('../middleware/adminAuth');
+const { requireQueueAccess } = require('../middleware/communityReporterAccess');
 const { finishMeTiming, requireAuth, timeMeStep } = require('../middleware/requireAuth');
 
 // ✅ Admin controllers
@@ -588,13 +589,13 @@ router.get('/stats', (_req, res) => {
 router.get('/media-kit', getAdminMediaKit);
 
 // GET /api/admin/reporters
-router.get('/reporters', listReporters);
+router.get('/reporters', requireQueueAccess, listReporters);
 
 // GET /api/admin/community/reporters (analytics)
-router.get('/community/reporters', getCommunityReporterAnalytics);
+router.get('/community/reporters', requireQueueAccess, getCommunityReporterAnalytics);
 
 // GET /api/admin/community/stats
-router.get('/community/stats', getCommunityStats);
+router.get('/community/stats', requireQueueAccess, getCommunityStats);
 
 // GET /api/admin/community/settings
 router.get('/community/settings', getAdminCommunitySettings);

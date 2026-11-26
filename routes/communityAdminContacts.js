@@ -6,7 +6,7 @@ const {
   safeDecodeURIComponent,
   normalizeEmail,
   findReporterContactByIdentifier,
-  deriveReporterStatsFromSubmissionsByEmail,
+  deriveReporterDirectoryStats,
 } = require('../services/reporterLookup.service');
 const {
   adminListReporterContacts,
@@ -139,7 +139,7 @@ router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
     const emailFromIdentifier = decoded.includes('@') ? normalizeEmail(decoded) : null;
     const emailForStats = emailFromContact || emailFromIdentifier;
 
-    const derived = emailForStats ? await deriveReporterStatsFromSubmissionsByEmail(emailForStats) : null;
+    const derived = await deriveReporterDirectoryStats(emailForStats, contact?._id);
 
     const emptyStats = {
       totalStories: 0,
@@ -166,7 +166,7 @@ router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
       status: contact && contact.status ? String(contact.status) : null,
     };
 
-    const stats = (derived && derived.stats) ? derived.stats : (contact && contact.stats ? contact.stats : emptyStats);
+    const stats = derived?.stats || emptyStats;
 
     if (debug) {
       console.log('[ADMIN][reporter-directory][lookup]', {

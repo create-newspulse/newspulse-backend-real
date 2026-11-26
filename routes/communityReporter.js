@@ -1,7 +1,10 @@
 const express = require('express');
 const { downloadReporterDocument, validateReporterDocumentReference } = require('../lib/privateReporterDocuments');
-const mongoose = require('mongoose');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const { authenticatedOwnerFields, ownedSubmissionFilter, reporterStoryFields, reporterReceipt } = require('../services/reporterSubmissionAccess');
+const { allowOwnerDrafts } = require('../services/reporterDraftScope');
+const { readCommunityStoryLanguage } = require('../middleware/lang');
+const { matchesReporterStoryFilters, reporterStoryState, resolveCommunityStoryPublications } = require('../services/communityStoryPublication');
 // Re-use legacy models from nested app for reporter + story linkage
 let Reporter = null;
 let ReporterStory = null;
@@ -23,7 +26,7 @@ const {
 const { getEffectiveCommunityAccessState } = require('../services/communityAccessToggleService');
 // NOTE: Phase-1 /submit handler is implemented inline below for clarity and
 // to keep it fully aligned with the public form payload.
-const { requireAdminAuth, requireAdminModule } = require('../middleware/adminAuth');
+const { requireAdminModule } = require('../middleware/adminAuth');
 const { optionalReporterPortalAuth, requireReporterPortalAuth } = require('../middleware/reporterPortalAuth');
 
 const router = express.Router();
@@ -37,7 +40,7 @@ function shouldLogReporterContactPipeline() {
 function logReporterContactPipeline(payload) {
   if (!shouldLogReporterContactPipeline()) return;
   try {
-    console.log('[reporter-contact-pipeline]', payload);
+    console.log('[reporter-contact-pipeline]', { stage: payload.stage });
   } catch (_) {}
 }
 async function requireCommunityReporterOpen(req, res, next) {
@@ -72,36 +75,16 @@ async function requireReporterPortalOpen(req, res, next) {
   }
 }
 
-function buildReporterPortalOwnershipFilter(reporter) {
-  const clauses = [];
-  if (reporter && reporter.reporterId && mongoose.isValidObjectId(String(reporter.reporterId))) {
-    const reporterAccountId = String(reporter.reporterId);
-    clauses.push({ reporterAccountId });
-    clauses.push({ reporterId: reporterAccountId });
-  }
-  return {
-    isDeleted: { $ne: true },
-    ...(clauses.length ? { $or: clauses } : { _id: null }),
-  };
+function getAuthenticatedReporterOwner(req, fallbackReporterId) {
+  if (!req.reporterPortal) return { reporterId: fallbackReporterId || undefined };
+  return { ...authenticatedOwnerFields(req.reporterPortal), reporterId: req.reporterPortal.reporterId };
 }
 
-function getAuthenticatedReporterOwner(req, fallbackReporterId) {
-  const reporterAccountId = req?.reporterPortal?.reporterId && mongoose.isValidObjectId(String(req.reporterPortal.reporterId))
-    ? String(req.reporterPortal.reporterId)
-    : null;
-  if (reporterAccountId) {
-    return {
-      reporterAccountId,
-      reporterId: reporterAccountId,
-      authenticated: true,
-    };
-  }
-
-  return {
-    reporterAccountId: undefined,
-    reporterId: fallbackReporterId || undefined,
-    authenticated: false,
-  };
+function submissionBody(req) {
+  const body = req.body || {};
+  if (!req.reporterPortal) return body;
+  const { email, fullName } = req.reporterPortal;
+  return { ...body, email, contactEmail: email, name: fullName || 'Reporter', fullName: fullName || 'Reporter' };
 }
 
 // POST /api/community-reporter/upload-id
@@ -121,8 +104,8 @@ router.post('/:id/withdraw', requireReporterPortalOpen, requireReporterPortalAut
     if (!id || !/^[a-fA-F0-9]{24}$/.test(String(id))) {
       return res.status(400).json({ ok: false, message: 'Invalid story id' });
     }
-    const ownershipFilter = buildReporterPortalOwnershipFilter(req.reporterPortal);
-    const story = await CommunitySubmission.findOne({ _id: id, ...ownershipFilter });
+    const ownershipFilter = ownedSubmissionFilter(req.reporterPortal);
+    const story = await allowOwnerDrafts(CommunitySubmission.findOne({ _id: id, ...ownershipFilter }), req.reporterPortal);
     if (!story) return res.status(404).json({ ok: false, message: 'Story not found' });
     const status = String(story.status || '').toLowerCase();
     if (!['under_review','pending','new','pending_founder'].includes(status)) {
@@ -133,7 +116,7 @@ router.post('/:id/withdraw', requireReporterPortalOpen, requireReporterPortalAut
     await story.save();
     return res.json({ ok: true });
   } catch (e) {
-    console.error('[COMMUNITY_REPORTER][withdraw-error]', e?.message || e);
+    console.error('[COMMUNITY_REPORTER][withdraw-error]');
     return res.status(500).json({ ok: false, message: 'Failed to withdraw story' });
   }
 });
@@ -149,9 +132,9 @@ function externalStatus(internal) {
 }
 
 // POST /api/community-reporter/submissions (public; authenticated reporter ownership is optional)
-router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, async (req, res) => {
+router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
-    const body = req.body || {};
+    const body = submissionBody(req);
     const deskMeta = inferSubmissionDeskMetadata(body);
     const {
       name,
@@ -248,7 +231,7 @@ router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortal
         journalistCharterAccepted,
       });
     } catch (err) {
-      console.error('[COMMUNITY_REPORTER][contact-upsert-failed]', err?.message || err);
+      console.error('[COMMUNITY_REPORTER][contact-upsert-failed]');
       // Continue without reporterContact (fallback legacy behavior)
     }
 
@@ -258,11 +241,10 @@ router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortal
     const attachments = extractSubmissionAttachments(body);
     const normalizedHeadline = (headline || title || '').trim();
     const normalizedStory = (story || content || '').trim();
-    // Log reporter email used for saving
-    console.log('[COMMUNITY_REPORTER][create] saving submission for reporterEmail:', (email || '').trim().toLowerCase());
     const owner = getAuthenticatedReporterOwner(req, reporterResult ? reporterResult.contactId : undefined);
     const submission = await CommunitySubmission.create({
       // Required duplicates for model
+      originalLanguage: req.communityStoryLanguage,
       reporterName: (fullName || name || '').trim(),
       reporterEmail: (email || '').trim().toLowerCase(),
       // Legacy/alias fields for compatibility
@@ -294,8 +276,7 @@ router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortal
       mediaLink: (attachments[0] && attachments[0].url) || undefined,
       // Defaults
       status: deskMeta.isYouthPulse ? 'NEW' : 'PENDING_FOUNDER',
-      reporterId: owner.reporterId,
-      reporterAccountId: owner.reporterAccountId,
+      ...owner,
       sourceType: reporterResult ? (reporterResult.contact.reporterType === 'journalist' ? 'journalist' : 'community') : (isProfessionalJournalist ? 'journalist' : 'community'),
       reporterVerificationLevel: (function () {
         if (!reporterResult || !reporterResult.contact || !reporterResult.contact.verificationLevel) return 'unverified';
@@ -315,36 +296,14 @@ router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortal
       try {
         await runCommunityAiChecks(submission);
       } catch (err) {
-        console.error('[CommunityAI] Failed to process reporter submission', err?.message || err);
+        console.error('[CommunityAI] Failed to process reporter submission');
         submission.status = 'PENDING_FOUNDER';
         try { await submission.save(); } catch (_) {}
       }
     }
-    return res.status(201).json({ success: true, item: {
-      id: submission._id.toString(),
-      name: submission.name,
-      email: submission.email,
-      location: submission.location,
-      category: submission.category,
-      desk: submission.desk || null,
-      track: submission.track || null,
-      submissionType: submission.submissionType || null,
-      intakeSource: submission.intakeSource || null,
-      attachments: Array.isArray(submission.attachments) ? submission.attachments : [],
-      headline: submission.headline,
-      story: submission.body,
-      aiHeadline: submission.aiHeadline,
-      aiBody: submission.aiBody,
-      riskScore: submission.riskScore,
-      flags: submission.flags,
-      status: externalStatus(submission.status),
-      reporterId: submission.reporterId ? String(submission.reporterId) : null,
-      sourceType: submission.sourceType,
-      reporterVerificationLevel: submission.reporterVerificationLevel,
-      createdAt: submission.createdAt,
-    }});
+    return res.status(201).json({ success: true, item: { ...reporterReceipt(submission), status: externalStatus(submission.status) } });
   } catch (e) {
-    console.error('[COMMUNITY_REPORTER][create-error]', e?.message || e);
+    console.error('[COMMUNITY_REPORTER][create-error]');
     return res.status(500).json({ success: false, message: 'Server error creating submission' });
   }
 });
@@ -352,32 +311,15 @@ router.post('/submissions', requireCommunityReporterOpen, optionalReporterPortal
 // Secure alias for older frontend integrations. Requires verified reporter portal auth.
 router.get('/my-stories', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
   try {
-    const docs = await CommunitySubmission
-      .find(buildReporterPortalOwnershipFilter(req.reporterPortal))
+    const docs = await allowOwnerDrafts(CommunitySubmission.find(ownedSubmissionFilter(req.reporterPortal)), req.reporterPortal)
       .sort({ createdAt: -1 })
       .lean();
 
-    const items = docs.map(s => {
-      const emailOut = (s.reporterEmailNorm || s.reporterEmail || s.email || (s.contact && s.contact.email) || null);
-      const nameOut = (s.reporterName || s.name || (s.contact && s.contact.name) || null);
-      const rawLocation = s.reporterLocation || null;
-      const locObj = s.location || s.locationDetail || null;
-      const city = (locObj && locObj.city) || s.city || rawLocation || null;
-      const locationText = rawLocation || (typeof city === 'string' ? city : null);
-
-      return {
-        id: String(s._id),
-        headline: s.headline || '',
-        story: s.body || '',
-        ageGroup: s.ageGroup || null,
-        status: s.status || 'NEW',
-        name: nameOut,
-        email: emailOut,
-        location: locationText,
-        locationObj: locObj,
-        createdAt: s.createdAt || null,
-        updatedAt: s.updatedAt || null,
-      };
+    const publications = await resolveCommunityStoryPublications(docs);
+    const items = docs.filter(doc => matchesReporterStoryFilters(doc, publications.get(String(doc._id)), req.query)).map(s => {
+      const fields = reporterStoryFields(s);
+      const state = reporterStoryState(s, publications.get(fields.id));
+      return { ...fields, ...state, status: state.portalStatus, location: fields.location?.city || null, locationObj: fields.location };
     });
 
     return res.status(200).json({
@@ -390,7 +332,7 @@ router.get('/my-stories', requireReporterPortalOpen, requireReporterPortalAuth, 
       submissions: items,
     });
   } catch (error) {
-    console.error('CommunityReporter my-stories error:', error);
+    console.error('CommunityReporter my-stories failed');
     return res.status(500).json({ message: 'Internal error in Community Reporter my stories' });
   }
 });
@@ -398,30 +340,30 @@ router.get('/my-stories', requireReporterPortalOpen, requireReporterPortalAuth, 
 // Secure alias for older frontend integrations. Requires verified reporter portal auth.
 router.get('/reporter-stories', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
   try {
-    const { status } = req.query || {};
-    const filter = buildReporterPortalOwnershipFilter(req.reporterPortal);
+    const filter = ownedSubmissionFilter(req.reporterPortal);
 
-    if (status && status !== 'all') {
-      filter.status = status;
-    }
-
-    const stories = await CommunitySubmission
-      .find(filter)
+    const stories = await allowOwnerDrafts(CommunitySubmission.find(filter), req.reporterPortal)
       .sort({ createdAt: -1 })
       .lean();
 
-    return res.json({ ok: true, stories: stories.map(({ reporterDocumentId, journalistIdFileId, ...story }) => story) });
+    const publications = await resolveCommunityStoryPublications(stories);
+    const filtered = stories.filter(doc => matchesReporterStoryFilters(doc, publications.get(String(doc._id)), req.query));
+    return res.json({ ok: true, stories: filtered.map(doc => {
+      const fields = reporterStoryFields(doc);
+      const state = reporterStoryState(doc, publications.get(fields.id));
+      return { ...fields, ...state, _id: fields.id, body: fields.story, status: state.portalStatus };
+    }) });
   } catch (err) {
-    console.error('Error in GET /reporter-stories', err);
+    console.error('Error in GET /reporter-stories');
     return res.status(500).json({ ok: false, error: 'internal_error' });
   }
 });
 
 // Phase 1 endpoints (public): submit + list by email
 // POST /api/community-reporter/submit
-router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, async (req, res) => {
+router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth, validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
-    const body = req.body || {};
+    const body = submissionBody(req);
     const deskMeta = inferSubmissionDeskMetadata(body);
     const { name, email, location, headline, title, story, content, ageGroup } = body;
 
@@ -502,12 +444,13 @@ router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth,
         },
       });
     } catch (err) {
-      console.error('ReporterContact upsert error:', err?.message || err);
+      console.error('ReporterContact upsert failed');
     }
 
     const owner = getAuthenticatedReporterOwner(req, reporterResult ? reporterResult.contactId : undefined);
     const submission = await CommunitySubmission.create({
       name: nameNorm,
+      originalLanguage: req.communityStoryLanguage,
       email: emailNorm,
       reporterName: nameNorm,
       reporterEmail: emailNorm,
@@ -529,8 +472,7 @@ router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth,
       status: deskMeta.isYouthPulse ? 'NEW' : 'NEW',
       sourceType: 'community',
       reporterVerificationLevel: 'unverified',
-      reporterId: owner.reporterId,
-      reporterAccountId: owner.reporterAccountId,
+      ...owner,
       phone: (body.phone || body.phoneNumber || body.mobile || body.mobileNumber || body.contactNumber || '').trim() || undefined,
       phoneNumber: (body.phone || body.phoneNumber || body.mobile || body.mobileNumber || body.contactNumber || '').trim() || undefined,
       mobile: (body.mobile || body.mobileNumber || '').trim() || undefined,
@@ -596,7 +538,7 @@ router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth,
     try {
       await upsertReporterContactFromSubmission(submission);
     } catch (err) {
-      console.error('ReporterContact upsert error:', err?.message || err);
+      console.error('ReporterContact upsert failed');
     }
 
     return res.status(201).json({
@@ -607,7 +549,7 @@ router.post('/submit', requireCommunityReporterOpen, optionalReporterPortalAuth,
       status: submission.status || null,
     });
   } catch (error) {
-    console.error('CommunityReporterSubmit error:', error);
+    console.error('CommunityReporterSubmit failed');
     // Surface validation errors as 400s to avoid noisy 500s for bad payloads.
     if (error && (error.name === 'ValidationError' || error.code === 11000)) {
       return res.status(400).json({ message: 'Invalid submission payload' });

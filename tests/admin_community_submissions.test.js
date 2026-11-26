@@ -1,12 +1,22 @@
+require('./helpers/publicNewsIsolation');
 const test = require('node:test');
 const assert = require('node:assert');
 const request = require('supertest');
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
 test.mock.method(require('dotenv'), 'config', () => ({ parsed: {} }));
-const signedCookie = 'np_admin_token=' + require('jsonwebtoken').sign({ role: 'founder', type: 'access', email: 'founder@example.invalid' }, process.env.JWT_SECRET, { expiresIn: '5m' });
+const accounts = require('./helpers/accountAuthFixture').accountAuthFixture();
+let token;
+let signedCookie;
+test.beforeEach(t => {
+  accounts.install(t);
+  token = accounts.token('founder');
+  signedCookie = 'np_admin_token=' + token;
+});
 
 const app = require('../server');
+const { installEditorialFixture } = require('./helpers/editorialLifecycleFixture');
+const { installCommunityHandoff } = require('./helpers/communityHandoffFixture');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const YouthPulseSubmission = require('../models/YouthPulseSubmission');
 
@@ -314,35 +324,21 @@ test('Admin community submissions unknown status falls back to equality', async 
 });
 
 // Decision route approve
-test('POST /api/admin/community-reporter/submissions/:id/decision approve sets APPROVED', async () => {
-  const originalFindById = CommunitySubmission.findById;
+test('POST /api/admin/community-reporter/submissions/:id/decision approves and creates the linked draft in test mode', async t => {
+  const state = installEditorialFixture(t);
   const testId = '507f1f77bcf86cd799439022';
-  let savedStatus = null; let savedRejectReason = null;
-  let savedDecisionBy = null; let savedDecisionAt = null;
-  CommunitySubmission.findById = (id) => ({
-    async lean() { return null; },
-    async save() { savedStatus = this.status; savedRejectReason = this.rejectReason; savedDecisionBy = this.decisionBy; savedDecisionAt = this.decisionAt; },
-    _id: testId,
-    status: 'PENDING_FOUNDER',
-    headline: 'Approve Me',
-    category: 'local',
-    location: 'Delhi',
-    createdAt: new Date(),
-    updatedAt: new Date(),
-    decisionBy: null,
-    decisionAt: null,
+  installCommunityHandoff(t, state, {
+    _id: testId, status: 'PENDING_FOUNDER', headline: 'Approve Me', body: 'Submission body', category: 'local',
   });
-  const res = await request(app)
-    .post(`/api/admin/community-reporter/submissions/${testId}/decision`)
-    .set('Cookie', signedCookie)
-    .send({ decision: 'approve' });
+  const res = await state.request('post', `/api/admin/community-reporter/submissions/${testId}/decision`, { decision: 'approve' });
   assert.strictEqual(res.statusCode, 200);
   assert.ok(res.body.success);
-  assert.strictEqual(savedStatus, 'APPROVED');
-  assert.strictEqual(savedRejectReason, undefined);
-  assert.ok(savedDecisionBy);
-  assert.ok(savedDecisionAt instanceof Date || typeof savedDecisionAt === 'object');
-  CommunitySubmission.findById = originalFindById;
+  assert.strictEqual(state.rows.News.length, 1);
+  assert.strictEqual(res.body.articleId, String(state.rows.News[0]._id));
+  assert.strictEqual(res.body.submission.linkedArticleId, res.body.articleId);
+  assert.strictEqual(res.body.submission.status, 'APPROVED');
+  assert.ok(res.body.submission.decisionBy);
+  assert.ok(state.rows.CommunitySubmission[0].decisionAt instanceof Date);
 });
 
 // Decision route reject
@@ -366,7 +362,7 @@ test('POST /api/admin/community-reporter/submissions/:id/decision reject sets RE
   });
   const res = await request(app)
     .post(`/api/admin/community-reporter/submissions/${testId}/decision`)
-    .set('Cookie', signedCookie)
+    .auth(token, { type: 'bearer' })
     .send({ decision: 'reject', rejectReason: 'Low quality' });
   assert.strictEqual(res.statusCode, 200);
   assert.ok(res.body.success);
@@ -394,7 +390,7 @@ test('PATCH /api/admin/community-reporter/youth-pulse/submissions/:id/status upd
 
   const res = await request(app)
     .patch(`/api/admin/community-reporter/youth-pulse/submissions/${testId}/status`)
-    .set('Cookie', signedCookie)
+    .auth(token, { type: 'bearer' })
     .send({ status: 'under_review' });
 
   assert.strictEqual(res.statusCode, 200);
@@ -420,7 +416,7 @@ test('POST /api/admin/community-reporter/submissions/:id/decision invalid return
   });
   const res = await request(app)
     .post(`/api/admin/community-reporter/submissions/${testId}/decision`)
-    .set('Cookie', signedCookie)
+    .auth(token, { type: 'bearer' })
     .send({ decision: 'not-valid' });
   assert.strictEqual(res.statusCode, 400);
   assert.ok(res.body && res.body.message && /invalid decision/i.test(res.body.message));

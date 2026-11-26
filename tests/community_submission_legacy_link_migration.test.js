@@ -211,34 +211,11 @@ test('legacy link migration dry-run reports eligible portal account matches with
   assert.strictEqual(result.noVerifiedReporterCount, 1);
 });
 
-test('legacy link migration confirm links only unowned records and never reassigns owned records', async () => {
-  const result = await runMigration({ args: { confirm: true, limit: 0 } });
-
-  assert.strictEqual(result.mode, 'confirm');
-  assert.strictEqual(result.writes.length, 2);
-  assert.strictEqual(result.writes.reduce((sum, write) => sum + write.modifiedCount, 0), 2);
-
-  const linked = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439101');
-  assert.strictEqual(String(linked.reporterAccountId), '507f191e810c19729de861aa');
-  assert.strictEqual(String(linked.reporterId), '507f191e810c19729de861aa');
-
-  const alreadyOwned = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439102');
-  assert.strictEqual(String(alreadyOwned.reporterAccountId), '507f191e810c19729de861aa');
-
-  const conflict = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439103');
-  assert.strictEqual(String(conflict.reporterAccountId), '507f191e810c19729de861cc');
-
-  const normalizedMatch = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439104');
-  assert.strictEqual(String(normalizedMatch.reporterAccountId), '507f191e810c19729de861bb');
-  assert.strictEqual(String(normalizedMatch.reporterId), '507f191e810c19729de861bb');
-
-  const conflictingLink = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439105');
-  assert.strictEqual(conflictingLink.reporterAccountId, null);
-  assert.strictEqual(String(conflictingLink.reporterId), '507f191e810c19729de861dd');
-
-  const restrictedMatch = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439106');
-  assert.strictEqual(restrictedMatch.reporterAccountId, null);
-  assert.strictEqual(restrictedMatch.reporterId, null);
+test('legacy diagnostics refuse to assign entitlement even with confirmation', async () => {
+  const before = clone(submissions);
+  await assert.rejects(runMigration({ args: { confirm: true, limit: 0 } }), /ownership assignment is disabled/);
+  assert.deepStrictEqual(submissions, before);
+  assert.strictEqual(updateCalls.length, 0);
 });
 
 test('legacy link migration leaves ambiguous portal account email matches untouched', async () => {
@@ -252,13 +229,14 @@ test('legacy link migration leaves ambiguous portal account email matches untouc
     directoryStatus: 'active',
   });
 
-  const result = await runMigration({ args: { confirm: true, limit: 0 } });
+  const result = await runMigration({ args: { confirm: false, limit: 0 } });
 
-  assert.strictEqual(result.mode, 'confirm');
+  assert.strictEqual(result.mode, 'dry-run');
   assert.strictEqual(result.counts.eligibleCount, 1);
   assert.strictEqual(result.counts.ambiguousCount, 2);
-  assert.strictEqual(result.writes.length, 1);
-  assert.strictEqual(updateCalls.length, 1);
+  assert.strictEqual(result.writes.length, 0);
+  assert.strictEqual(updateCalls.length, 0);
+  assert.strictEqual(result.ownershipReview.noSubmittingAccountWitness, 6);
 
   const ambiguous = submissions.find((submission) => submission._id === '507f1f77bcf86cd799439101');
   assert.strictEqual(ambiguous.reporterAccountId, null);

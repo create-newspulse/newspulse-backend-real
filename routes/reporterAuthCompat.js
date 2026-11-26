@@ -11,7 +11,8 @@ function forwardToReporterPortal(targetPath) {
       req.reporterAuthCompatPath = req.originalUrl || req.url || targetPath;
       const queryIndex = String(req.url || '').indexOf('?');
       const query = queryIndex >= 0 ? String(req.url || '').slice(queryIndex) : '';
-      req.url = `${targetPath}${query}`;
+      const path = targetPath.includes(':id') ? targetPath.replace(':id', encodeURIComponent(req.params.id)) : targetPath;
+      req.url = `${path}${query}`;
       return reporterPortalRouter.handle(req, res, next);
     } catch (error) {
       return next(error);

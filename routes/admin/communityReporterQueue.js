@@ -1,12 +1,11 @@
 const express = require('express');
-const { requireAdminModule } = require('../../middleware/adminAuth');
-const requireAdminAuth = requireAdminModule('communityReporterQueue');
+const { requireQueueAccess } = require('../../middleware/communityReporterAccess');
 const { getCommunityReporterQueue } = require('../../controllers/communityReporterController');
 
 const router = express.Router();
 
 // GET /community-reporter/queue (mounted under /api/admin and aliases)
-router.get('/community-reporter/queue', requireAdminAuth, async (req, res) => {
+router.get('/community-reporter/queue', requireQueueAccess, async (req, res) => {
   try {
     // Reuse public controller logic but adapt shape to { items: [...] }
     const mockRes = {

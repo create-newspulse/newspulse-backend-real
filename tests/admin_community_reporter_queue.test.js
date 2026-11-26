@@ -6,7 +6,8 @@ process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
 test.mock.method(require('dotenv'), 'config', () => ({ parsed: {} }));
 const app = require('../server');
 
-const signedCookie = 'np_admin_token=' + require('jsonwebtoken').sign({ role: 'founder', type: 'access' }, process.env.JWT_SECRET, { expiresIn: '5m' });
+const accounts = require('./helpers/accountAuthFixture').accountAuthFixture();
+test.beforeEach(t => accounts.install(t));
 
 test('GET /api/admin/community-reporter/queue without auth returns 401', async () => {
   const res = await request(app).get('/api/admin/community-reporter/queue?status=pending');
@@ -15,10 +16,15 @@ test('GET /api/admin/community-reporter/queue without auth returns 401', async (
   assert.ok(res.body.ok === false);
 });
 
-test('GET /api/admin/community-reporter/queue with signed Founder cookie returns 200 JSON', async () => {
+test('GET /api/admin/community-reporter/queue with signed Founder cookie returns 200 JSON', async t => {
+  const empty = { sort() { return this; }, limit() { return this; }, lean: async () => [] };
+  for (const Model of [require('../models/CommunitySubmission'), require('../models/YouthPulseSubmission')]) {
+    t.mock.method(Model, 'find', () => empty);
+    t.mock.method(Model, 'countDocuments', async () => 0);
+  }
   const res = await request(app)
     .get('/api/admin/community-reporter/queue?status=pending')
-    .set('Cookie', signedCookie);
+    .set('Cookie', 'np_admin_token=' + accounts.token('founder'));
   assert.equal(res.status, 200);
   assert.equal(typeof res.body, 'object');
   assert.ok(res.body.ok === true);

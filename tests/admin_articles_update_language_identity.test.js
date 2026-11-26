@@ -119,6 +119,14 @@ function assertSingleActiveSlotQuery(stubs, lang) {
   assert.equal(excludesDeletedStatus(stubs.findOneQueries[0]), true);
 }
 
+function addCanonicalSource(state, child, lang) {
+  state.rows.News.push(makeArticle({
+    _id: child.sourceArticleId, sourceArticleId: child.sourceArticleId, sourceLanguage: lang,
+    language: lang, lang, originalLang: lang, slug: 'canonical-source', slugs: { [lang]: 'canonical-source' },
+    translationGroupId: child.translationGroupId, translationKey: child.translationKey,
+  }));
+}
+
 function installDraftRestoreStubs(t, draftDoc, options = {}) {
   const stubs = installUpdateStubs(t, draftDoc, options);
   return {
@@ -141,6 +149,7 @@ test('editing a published Regional child syncs content and media without changin
     geo: { state: null, district: null, city: null },
   });
   state.rows.News.push(before);
+  addCanonicalSource(state, before, 'gu');
   const copies = [];
   const syncCopy = PublicArticle.findOneAndUpdate;
   t.mock.method(PublicArticle, 'findOneAndUpdate', (filter, update, options) => {
@@ -160,7 +169,13 @@ test('editing a published Regional child syncs content and media without changin
   assert.equal(res.body.article.views, before.views);
   assert.equal(res.body.article.publishedAt, before.publishedAt.toISOString());
   assert.ok(copies.length > 0);
-  const copy = copies.at(-1).update.$set;
+  const written = copies.find(entry => entry.update.$setOnInsert?.sourceNewsId === before._id);
+  assert.ok(written);
+  for (const field of ['sourceNewsId', 'sourceArticleId', 'publishedAt', 'status', 'slug', 'views']) {
+    assert.equal(Object.hasOwn(written.update.$set, field), false, field);
+  }
+  const copy = state.rows.Article.find(row => row.sourceNewsId === before._id);
+  assert.ok(copy);
   assert.equal(copy.sourceNewsId, before._id);
   assert.equal(copy.status, 'published');
   assert.deepEqual(copy.publishedAt, before.publishedAt);
@@ -170,7 +185,15 @@ test('editing a published Regional child syncs content and media without changin
   assert.equal(copy.geo.state, 'gujarat');
   assert.equal(copy.sourceArticleId, before.sourceArticleId);
   assert.equal(copy.translationKey, before.translationKey);
-  assert.equal(Object.hasOwn(copy, 'views'), false);
+  const { _id: originalCopyId } = copy;
+  const updated = await state.request('put', `/api/articles/${before._id}`, { summary: 'Second regional summary' });
+  assert.equal(updated.status, 200);
+  const liveCopies = state.rows.Article.filter(row => row.sourceNewsId === before._id);
+  assert.equal(liveCopies.length, 1);
+  assert.equal(liveCopies[0]._id, originalCopyId);
+  assert.equal(liveCopies[0].summary, 'Second regional summary');
+  assert.equal(liveCopies[0].slug, copy.slug);
+  assert.deepEqual(liveCopies[0].publishedAt, before.publishedAt);
 });
 
 test('PUT existing EN article edit does not perform a false duplicate-language conflict', async (t) => {
@@ -292,14 +315,15 @@ test('PUT published EN edit succeeds when only same-group EN duplicate is soft-d
   assertNoIdentityRewrite(stubs.updates[0].op);
 });
 
-test('PUT language change ignores soft-deleted same-language duplicate but query excludes deleted records', async (t) => {
+test('PUT language change for a verified child checks the active language slot, excluding deleted records', async (t) => {
   const id = '507f1f77bcf86cd799439a25';
-  const stubs = installUpdateStubs(t, makeArticle({ _id: id, language: 'en', lang: 'en', originalLang: 'en' }), {
+  const child = makeArticle({ _id: id, language: 'en', lang: 'en', originalLang: 'en', sourceLanguage: 'hi' });
+  const stubs = installUpdateStubs(t, child, {
     duplicateForQuery: (query) => (hasLanguageClause(query, 'gu') && !excludesDeletedStatus(query)
       ? { _id: '507f1f77bcf86cd799439c25', language: 'gu', lang: 'gu', status: 'deleted', translationGroupId: 'tg-update-language-1' }
       : null),
   });
-
+  addCanonicalSource(stubs.state, child, 'hi');
   const res = await putArticle(id, { content: '<p>Edited body</p>', language: 'gu' });
 
   assert.equal(res.statusCode, 200);
@@ -307,6 +331,29 @@ test('PUT language change ignores soft-deleted same-language duplicate but query
   assert.equal(excludesDeletedStatus(stubs.findOneQueries[0]), true);
   assert.equal(stubs.updates[0].op.$set.language, 'gu');
   assert.equal(stubs.updates[0].op.$set.lang, 'gu');
+  assert.equal(stubs.state.rows.News.find(row => row._id === id).sourceArticleId, child.sourceArticleId);
+});
+
+test('an available active slot does not authorize relabeling a group with a persisted retired edition', async t => {
+  const child = makeArticle({ sourceLanguage: 'hi' });
+  const stubs = installUpdateStubs(t, child, {
+    duplicate: { _id: '507f1f77bcf86cd799439c25', language: 'gu', lang: 'gu', originalLang: 'gu',
+      sourceLanguage: 'hi', status: 'deleted', deletedAt: new Date('2024-01-01') },
+  });
+  addCanonicalSource(stubs.state, child, 'hi');
+  const before = structuredClone(stubs.state.rows);
+  const conflict = await putArticle(child._id, { content: '<p>Edited body</p>', language: 'gu' });
+  assert.equal(conflict.statusCode, 409);
+  assert.equal(conflict.body.code, 'TRANSLATION_SOURCE_IDENTITY_INVALID');
+  assert.match(conflict.body.message, /historical edition group/i);
+  assertSingleActiveSlotQuery(stubs, 'gu');
+  assert.deepEqual(stubs.state.rows, before);
+  assert.deepEqual(stubs.state.invalidations, []);
+  const edit = await putArticle(child._id, { content: '<p>Edited body</p>' });
+  assert.equal(edit.statusCode, 200);
+  assert.equal(stubs.state.rows.News[0].language, 'en');
+  assert.equal(stubs.state.rows.News[0].content, '<p>Edited body</p>');
+  assert.deepEqual(stubs.state.rows.News[1], before.News[1]);
 });
 
 test('PUT published GU changed into existing active GU slot returns genuine 409', async (t) => {
@@ -446,13 +493,27 @@ test('POST draft restore rejects duplicate soft-deleted GU editions without part
 
 test('PUT duplicate validation query excludes the current article id', async (t) => {
   const id = '507f1f77bcf86cd799439a19';
-  const stubs = installUpdateStubs(t, makeArticle({ _id: id, language: 'en', lang: 'en', originalLang: 'en' }));
+  const child = makeArticle({ _id: id, language: 'en', lang: 'en', originalLang: 'en', sourceLanguage: 'gu' });
+  const stubs = installUpdateStubs(t, child);
+  addCanonicalSource(stubs.state, child, 'gu');
 
   const res = await putArticle(id, { content: '<p>Edited body</p>', language: 'hi' });
 
   assert.equal(res.statusCode, 200);
   assert.equal(stubs.findOneQueries.length, 1);
   assert.deepEqual(stubs.findOneQueries[0]._id, { $ne: id });
+  assert.equal(stubs.state.rows.News.find(row => row._id === id).language, 'hi');
+});
+
+test('a language slot is not permission to change an edition with a missing canonical source', async t => {
+  const child = makeArticle();
+  const { state } = installUpdateStubs(t, child);
+  const before = structuredClone(state.rows);
+  const response = await putArticle(child._id, { language: 'hi' });
+  assert.equal(response.status, 409);
+  assert.equal(response.body.code, 'TRANSLATION_SOURCE_IDENTITY_INVALID');
+  assert.deepEqual(state.rows, before);
+  assert.deepEqual(state.invalidations, []);
 });
 
 test('PUT ordinary edit leaves translation identity fields unchanged', async (t) => {

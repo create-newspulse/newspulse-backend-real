@@ -165,9 +165,12 @@ async function requireAdminJwt(req, res, next, { readOnly = false } = {}) {
   }
 }
 
-function requireAdminModule(moduleKey) {
+// A stricter signed-admin guard can be intersected with the module policy
+// without re-authenticating or evaluating two different account snapshots.
+function requireAdminModule(moduleKey, authenticate = requireAdminAuth) {
   const authorize = requireModuleAccess(moduleKey);
-  return (req, res, next) => requireAdminAuth(req, res, () => {
+  return (req, res, next) => authenticate(req, res, (err) => {
+    if (err) return next(err);
     req.user = req.admin;
     return authorize(req, res, next);
   });

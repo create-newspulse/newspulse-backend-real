@@ -2,7 +2,7 @@ const express = require('express');
 const { upsertReporterContactFromPayload } = require('../services/reporterContactService');
 const ReporterContact = require('../models/ReporterContact');
 const CommunitySubmission = require('../models/CommunitySubmission');
-const { requireAdminAuth } = require('../middleware/adminAuth');
+const { requireQueueAccess, requireQueueManagement } = require('../middleware/communityReporterAccess');
 const { findReporterContactByIdentifier } = require('../services/reporterLookup.service');
 
 const router = express.Router();
@@ -97,7 +97,7 @@ router.post('/apply', async (req, res) => {
 });
 
 // GET /admin/community/journalist-applications (admin)
-router.get('/admin/community/journalist-applications', requireAdminAuth, async (req, res) => {
+router.get('/admin/community/journalist-applications', requireQueueAccess, async (req, res) => {
   try {
     const { status = 'all' } = req.query || {};
     const page = Math.max(parseInt(req.query.page || '1', 10), 1);
@@ -156,7 +156,7 @@ router.get('/admin/community/journalist-applications', requireAdminAuth, async (
 });
 
 // POST /admin/community/journalists/:reporterId/verify
-router.post('/admin/community/journalists/:reporterId/verify', requireAdminAuth, async (req, res) => {
+router.post('/admin/community/journalists/:reporterId/verify', requireQueueManagement, async (req, res) => {
   try {
     const { reporterId } = req.params || {};
     if (!reporterId) return res.status(400).json({ ok: false, message: 'Invalid reporterId' });
@@ -186,7 +186,7 @@ router.post('/admin/community/journalists/:reporterId/verify', requireAdminAuth,
 });
 
 // POST /admin/community/journalists/:reporterId/reject
-router.post('/admin/community/journalists/:reporterId/reject', requireAdminAuth, async (req, res) => {
+router.post('/admin/community/journalists/:reporterId/reject', requireQueueManagement, async (req, res) => {
   try {
     const { reporterId } = req.params || {};
     if (!reporterId) return res.status(400).json({ ok: false, message: 'Invalid reporterId' });

@@ -1,6 +1,8 @@
 const express = require('express');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { requireAdminAuth } = require('../../middleware/adminAuth');
+const { requireQueueAccess } = require('../../middleware/communityReporterAccess');
+const communityHandoff = require('../../services/communityDraftFromSubmission');
 
 const router = express.Router();
 
@@ -42,17 +44,13 @@ router.get('/submissions/:id', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/admin/community/submissions/:id/approve
-router.post('/submissions/:id/approve', requireAdminAuth, async (req, res) => {
+router.post('/submissions/:id/approve', requireQueueAccess, async (req, res) => {
   try {
     const { id } = req.params;
-    const doc = await CommunitySubmission.findById(id);
-    if (!doc) return res.status(404).json({ success: false, message: 'Not found' });
-    doc.status = 'APPROVED';
-    await doc.save();
-    return res.json({ success: true });
+    const { article, created } = await communityHandoff.createDraftArticleFromSubmission(id, { req });
+    return res.json({ success: true, articleId: String(article._id), created });
   } catch (e) {
-    console.error('[ADMIN_COMMUNITY][approve-error]', e?.message || e);
-    return res.status(500).json({ success: false, message: 'Failed to approve submission' });
+    return communityHandoff.handoffError(res, e);
   }
 });
 

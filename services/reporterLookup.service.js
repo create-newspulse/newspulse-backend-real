@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 const ReporterContact = require('../models/ReporterContact');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const { normalizeEmail: normalizeReporterEmail } = require('../lib/normalizeEmail');
+const { canonicalMailbox, findMailboxCandidates } = require('./reporterPortalAccount');
+const { communityReviewQueryLabels } = require('./communitySubmissionWorkflow');
 
 function safeDecodeURIComponent(value) {
   const raw = value == null ? '' : String(value);
@@ -35,7 +37,8 @@ async function findReporterContactByIdentifier(identifierRaw) {
 
   const email = normalizeEmail(identifier);
   if (email && email.includes('@')) {
-    const contact = await ReporterContact.findOne({ $or: [{ emailLower: email }, { email }] });
+    const matches = canonicalMailbox({ email }) ? await findMailboxCandidates(email, { lean: false }) : [];
+    const contact = matches.length === 1 && canonicalMailbox(matches[0]) === email ? matches[0] : null;
     return { identifier: email, kind: 'email', contact };
   }
 
@@ -61,42 +64,31 @@ function buildSubmissionEmailMatch(emailNorm) {
   };
 }
 
-async function deriveReporterStatsFromSubmissionsByEmail(emailRaw) {
+async function deriveReporterDirectoryStats(emailRaw, assignedContactId) {
   const emailNorm = normalizeEmail(emailRaw);
-  if (!emailNorm) return null;
-
-  const match = buildSubmissionEmailMatch(emailNorm);
+  let match = buildSubmissionEmailMatch(emailNorm);
+  // A legacy contact may have no mailbox. Its directory assignment scopes
+  // Admin statistics, never private Portal access.
+  if (!match && assignedContactId != null) {
+    if (!mongoose.isObjectIdOrHexString(assignedContactId)) throw new Error('Invalid directory contact reference for statistics.');
+    match = { reporterId: new mongoose.Types.ObjectId(String(assignedContactId)), isDeleted: { $ne: true } };
+  }
   if (!match) return null;
 
-  const approvedStatuses = [
-    'APPROVED', 'approved',
-    'PUBLISHED', 'published', 'PUBLISH', 'publish',
-  ];
-  const publishedStatuses = ['PUBLISHED', 'published', 'PUBLISH', 'publish'];
-  const pendingStatuses = [
-    'NEW', 'new',
-    'PENDING', 'pending',
-    'UNDER_REVIEW', 'under_review', 'UNDERREVIEW', 'underreview',
-    'PENDING_FOUNDER', 'pending_founder', 'PENDINGFOUNDER', 'pendingfounder',
-    'AI_REVIEWED', 'ai_reviewed',
-  ];
-  const rejectedStatuses = [
-    'REJECTED', 'rejected',
-    'TRASH', 'trash',
-    'DISCARDED', 'discarded',
-    'ARCHIVED', 'archived',
-    'DELETED', 'deleted',
-  ];
+  const approvedStatuses = communityReviewQueryLabels('approved');
+  const pendingStatuses = communityReviewQueryLabels('pending');
+  const rejectedStatuses = communityReviewQueryLabels('rejected');
   const withdrawnStatuses = ['WITHDRAWN', 'withdrawn'];
 
-  const [totalStories, approvedStories, pendingStories, rejectedStories, withdrawnStories, publishedStories, latest] = await Promise.all([
+  const [totalStories, approvedStories, pendingStories, rejectedStories, withdrawnStories, publishedStories, latest, first] = await Promise.all([
     CommunitySubmission.countDocuments(match),
     CommunitySubmission.countDocuments({ ...match, status: { $in: approvedStatuses } }),
     CommunitySubmission.countDocuments({ ...match, status: { $in: pendingStatuses } }),
     CommunitySubmission.countDocuments({ ...match, status: { $in: rejectedStatuses } }),
     CommunitySubmission.countDocuments({ ...match, status: { $in: withdrawnStatuses } }),
-    CommunitySubmission.countDocuments({ ...match, status: { $in: publishedStatuses } }),
+    require('./communityPublicationCounts').countPublishedSubmissions(CommunitySubmission, match),
     CommunitySubmission.findOne(match).sort({ createdAt: -1 }).lean(),
+    CommunitySubmission.findOne(match).sort({ createdAt: 1 }).select('createdAt').lean(),
   ]);
 
   const reporterName =
@@ -115,6 +107,7 @@ async function deriveReporterStatsFromSubmissionsByEmail(emailRaw) {
       rejectedStories: Number(rejectedStories || 0),
       withdrawnStories: Number(withdrawnStories || 0),
       publishedStories: Number(publishedStories || 0),
+      firstStoryAt: first?.createdAt || null,
       lastStoryAt: latest?.createdAt || null,
       lastStoryTitle: latest?.headline ? String(latest.headline).trim() : null,
     },
@@ -126,5 +119,6 @@ module.exports = {
   normalizeEmail,
   isValidObjectId,
   findReporterContactByIdentifier,
-  deriveReporterStatsFromSubmissionsByEmail,
+  deriveReporterDirectoryStats,
+  deriveReporterStatsFromSubmissionsByEmail: deriveReporterDirectoryStats,
 };

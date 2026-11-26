@@ -1,7 +1,6 @@
 const express = require('express');
 
-const { requireAdminAuth, requireAdminModule, requireFounderOrAdmin } = require('../middleware/adminAuth');
-const requireQueueAccess = requireAdminModule('communityReporterQueue');
+const { requireQueueAccess, requireQueueManagement } = require('../middleware/communityReporterAccess');
 const {
   queueUnresolved,
   queueMissingEmail,
@@ -36,11 +35,11 @@ router.get('/directory', requireQueueAccess, getReporterDirectory);
 
 // CRM primitives
 router.get('/profiles/:profileId/debug', requireQueueAccess, profileDebug);
-router.post('/profiles/:profileId/notes', requireAdminAuth, addNote);
-router.post('/profiles/:profileId/tasks', requireAdminAuth, createTask);
+router.post('/profiles/:profileId/notes', requireQueueAccess, addNote);
+router.post('/profiles/:profileId/tasks', requireQueueAccess, createTask);
 
 // Founder/Admin ops
-router.post('/backfill', requireFounderOrAdmin, backfillProfiles);
-router.post('/merge/suggestions/run', requireFounderOrAdmin, runMergeSuggestions);
+router.post('/backfill', requireQueueManagement, backfillProfiles);
+router.post('/merge/suggestions/run', requireQueueManagement, runMergeSuggestions);
 
 module.exports = router;

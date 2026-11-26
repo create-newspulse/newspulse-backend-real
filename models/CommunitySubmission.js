@@ -1,5 +1,11 @@
 const mongoose = require('mongoose');
 const { isReporterDocumentId } = require('../services/reporterDocumentStorage');
+const { installDraftScope, privateDraft } = require('../services/reporterDraftScope');
+
+function ownedWorkingDraft(doc) {
+  return /^draft$/i.test(doc.status || '') && !!doc.submittedByAccountId
+    && String(doc.submittedByAccountId) === String(doc.reporterAccountId);
+}
 
 // Phase 1 Community Reporter simplified semantics are layered on top of
 // the existing (more advanced) schema. We keep the extended fields for
@@ -57,11 +63,15 @@ const CommunitySubmissionSchema = new mongoose.Schema({
   intakeSource: { type: String, required: false, trim: true, default: null, index: true },
   track: { type: String, required: false, trim: true, default: null, index: true },
   category: { type: String, required: false, trim: true, default: null },
-  headline: { type: String, required: true, trim: true, maxlength: 200 },
+  headline: { type: String, required() { return !ownedWorkingDraft(this) || !this.body; }, trim: true, maxlength: 200 },
   storyBody: { type: String, required: false, trim: true, maxlength: 50000 },
   // Use `body` as the stored field; accept `story` as an alias so Phase-1 payloads
   // can send { story: "..." } without causing validation errors.
-  body: { type: String, required: true, trim: true, maxlength: 50000, alias: 'story' },
+  body: { type: String, required() { return !ownedWorkingDraft(this) || !this.headline; }, trim: true, maxlength: 50000, alias: 'story' },
+  portalDraftPrivate: { type: Boolean },
+  draftCreateProof: { type: String, immutable: true, select: false },
+  generalEthicsAccepted: { type: Boolean },
+  generalEthicsAcceptedAt: { type: Date },
   originalLanguage: { type: String, required: false, trim: true, default: null, index: true },
   firstHandClaim: { type: Boolean, required: false, default: false },
   optionalSourceLinks: { type: [String], required: false, default: [] },
@@ -94,6 +104,10 @@ const CommunitySubmissionSchema = new mongoose.Schema({
   riskLevel: { type: String, required: false, trim: true, default: null, index: true },
   verificationNotes: { type: String, required: false, trim: true },
   editorialNotes: { type: String, required: false, trim: true },
+  // Explicit contributor-addressed text only. Never default from a decision or private note.
+  reporterFeedback: { type: String, trim: true, maxlength: 2000, default: null },
+  reporterFeedbackBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  reporterFeedbackAt: { type: Date },
   rejectionReason: { type: String, required: false, trim: true },
   cleanedHeadline: { type: String, required: false, trim: true, maxlength: 200 },
   cleanedSummary: { type: String, required: false, trim: true, maxlength: 600 },
@@ -153,8 +167,9 @@ const CommunitySubmissionSchema = new mongoose.Schema({
   },
   // Link to normalized reporter contact directory entry (new Verified Journalist system)
   reporterId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReporterContact', index: true },
-  // Authenticated Reporter Portal account owner. This is server-derived only.
-  reporterAccountId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReporterContact', default: null, index: true },
+  reporterAccountId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReporterContact', default: null, index: true, immutable: true },
+  // No legacy default or backfill: a directory or email match is not proof of original submission.
+  submittedByAccountId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReporterContact', immutable: true },
   // Snapshot of reporter source type at submission time
   sourceType: { type: String, enum: ['community', 'journalist'], default: 'community', index: true },
   // Snapshot of reporter verification level at submission time
@@ -306,7 +321,7 @@ CommunitySubmissionSchema.pre('validate', function(next) {
 // Never throws (to avoid breaking Community Story Desk flows).
 CommunitySubmissionSchema.post('save', async function(doc) {
   try {
-    if (!doc || !doc._id) return;
+    if (!doc || !doc._id || privateDraft(doc)) return;
     if (String(process.env.NODE_ENV || '').toLowerCase() === 'test') return;
 
     // 1) Upsert ReporterContact (email-keyed) and backfill submission.reporterId
@@ -354,4 +369,5 @@ CommunitySubmissionSchema.post('save', async function(doc) {
   } catch (_) {}
 });
 
+installDraftScope(CommunitySubmissionSchema);
 module.exports = mongoose.models.CommunitySubmission || mongoose.model('CommunitySubmission', CommunitySubmissionSchema);

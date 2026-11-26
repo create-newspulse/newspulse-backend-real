@@ -64,6 +64,8 @@ test('POST /api/community/submissions accepts public form aliases and stores pen
         category: 'other',
         headline: 'Sample Headline',
         story: 'This is a valid story body',
+        originalLanguage: 'gu',
+        preferredLanguages: ['en'],
         acceptTerms: true,
       });
 
@@ -73,6 +75,7 @@ test('POST /api/community/submissions accepts public form aliases and stores pen
     assert.equal(stub.captured[0].reporterName, 'Test Reporter');
     assert.equal(stub.captured[0].category, 'General Tip');
     assert.equal(stub.captured[0].acceptTerms, true);
+    assert.equal(stub.captured[0].originalLanguage, 'gu');
   } finally {
     stub.restore();
   }
@@ -215,6 +218,8 @@ test('POST /api/community/submissions ignores extra frontend metadata without 50
         title: 'Metadata headline',
         content: 'Metadata story body',
         reporterAccountId: 'client-reporter-123',
+        submittedByAccountId: 'client-reporter-123',
+        reporterFeedback: 'not set by reporters',
         status: 'APPROVED',
         sourceType: 'journalist',
         reporterVerificationLevel: 'journalist_verified',
@@ -234,6 +239,11 @@ test('POST /api/community/submissions ignores extra frontend metadata without 50
     assert.equal(stub.captured[0].category, 'Civic Issue');
     assert.equal(stub.captured[0].reporterUserId, undefined);
     assert.equal(stub.captured[0].reporterAccountId, undefined);
+    assert.equal(stub.captured[0].submittedByAccountId, undefined);
+    assert.equal(stub.captured[0].reporterFeedback, undefined);
+    for (const key of ['email', 'phone', 'editorialNotes', 'policyNotes', 'riskScore', 'contact']) {
+      assert.equal(Object.hasOwn(res.body.item, key), false);
+    }
     assert.equal(stub.captured[0].status, 'PENDING_FOUNDER');
     assert.equal(stub.captured[0].sourceType, 'community');
     assert.equal(stub.captured[0].reporterVerificationLevel, 'unverified');

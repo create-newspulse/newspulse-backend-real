@@ -1,9 +1,10 @@
 const express = require('express');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const communityHandoff = require('../services/communityDraftFromSubmission');
 const YouthPulseContributor = require('../models/YouthPulseContributor');
 const YouthPulseSubmission = require('../models/YouthPulseSubmission');
-const { requireAdminAuth, requireAdminModule } = require('../middleware/adminAuth');
-const requireQueueAccess = requireAdminModule('communityReporterQueue');
+const { requireAdminAuth, requireFounderOnly } = require('../middleware/adminAuth');
+const { requireQueueAccess, requireQueueManagement } = require('../middleware/communityReporterAccess');
 const { getCommunityReporterSettings, updateCommunityReporterSettings } = require('../newspulse-backend-real-main/controllers/communityReporterSettingsController');
 const { adminListReporterContacts } = require('../controllers/communityReporterController');
 const {
@@ -72,7 +73,7 @@ router.get('/youth-pulse/submissions/:id', requireQueueAccess, async (req, res) 
   }
 });
 
-router.patch('/youth-pulse/submissions/:id/status', requireAdminAuth, async (req, res) => {
+router.patch('/youth-pulse/submissions/:id/status', requireQueueAccess, async (req, res) => {
   try {
     const submission = await loadYouthPulseSubmission(req, res);
     if (!submission) return;
@@ -122,7 +123,7 @@ router.patch('/youth-pulse/submissions/:id/status', requireAdminAuth, async (req
   }
 });
 
-router.patch('/youth-pulse/submissions/:id/editorial', requireAdminAuth, async (req, res) => {
+router.patch('/youth-pulse/submissions/:id/editorial', requireQueueAccess, async (req, res) => {
   try {
     const submission = await loadYouthPulseSubmission(req, res);
     if (!submission) return;
@@ -151,7 +152,7 @@ router.patch('/youth-pulse/submissions/:id/editorial', requireAdminAuth, async (
   }
 });
 
-router.patch('/youth-pulse/submissions/:id/track', requireAdminAuth, async (req, res) => {
+router.patch('/youth-pulse/submissions/:id/track', requireQueueAccess, async (req, res) => {
   try {
     const submission = await loadYouthPulseSubmission(req, res);
     if (!submission) return;
@@ -172,7 +173,7 @@ router.patch('/youth-pulse/submissions/:id/track', requireAdminAuth, async (req,
   }
 });
 
-router.post('/youth-pulse/submissions/:id/approve', requireAdminAuth, async (req, res) => {
+router.post('/youth-pulse/submissions/:id/approve', requireQueueAccess, async (req, res) => {
   try {
     const submission = await loadYouthPulseSubmission(req, res);
     if (!submission) return;
@@ -200,7 +201,7 @@ router.post('/youth-pulse/submissions/:id/approve', requireAdminAuth, async (req
   }
 });
 
-router.post('/youth-pulse/submissions/:id/reject', requireAdminAuth, async (req, res) => {
+router.post('/youth-pulse/submissions/:id/reject', requireQueueAccess, async (req, res) => {
   try {
     const submission = await loadYouthPulseSubmission(req, res);
     if (!submission) return;
@@ -264,8 +265,8 @@ async function createYouthPulseDraftHandler(req, res) {
   }
 }
 
-router.post('/youth-pulse/submissions/:id/create-draft', requireAdminAuth, createYouthPulseDraftHandler);
-router.post('/youth-pulse/submissions/:id/publish', requireAdminAuth, createYouthPulseDraftHandler);
+router.post('/youth-pulse/submissions/:id/create-draft', requireQueueAccess, createYouthPulseDraftHandler);
+router.post('/youth-pulse/submissions/:id/publish', requireQueueAccess, createYouthPulseDraftHandler);
 
 router.get('/youth-pulse/contributors', requireQueueAccess, async (req, res) => {
   try {
@@ -306,7 +307,7 @@ router.get('/youth-pulse/contributors/:id', requireQueueAccess, async (req, res)
   }
 });
 
-router.patch('/youth-pulse/contributors/:id', requireAdminAuth, async (req, res) => {
+router.patch('/youth-pulse/contributors/:id', requireQueueManagement, async (req, res) => {
   try {
     const contributor = await YouthPulseContributor.findById(req.params.id);
     if (!contributor) {
@@ -374,23 +375,30 @@ router.get('/submissions', requireQueueAccess, async (req, res) => {
     return res.status(500).json({ success: false, message: 'Failed to load community submissions' });
   }
 });
-router.patch('/submissions/:id/status', requireAdminAuth, async (req, res) => {
+router.patch('/submissions/:id/status', requireQueueAccess, async (req, res) => {
   try {
     const { id } = req.params;
     const { status, rejectReason } = req.body || {};
+    if (/^publish(?:ed)?$/i.test(String(status).trim())) return communityHandoff.publisherRequired(res);
     if (!status || !['APPROVED', 'REJECTED'].includes(status)) {
       return res.status(400).json({ ok: false, message: 'Status must be APPROVED or REJECTED' });
+    }
+    if (status === 'APPROVED') {
+      try {
+        const { submission, article, created } = await communityHandoff.createDraftArticleFromSubmission(id, { req });
+        const { _id, name, email, location, category, headline, status: savedStatus, updatedAt } = submission;
+        return res.json({ ok: true, articleId: String(article._id), created, submission: {
+          _id, name, email, location, category, headline, status: savedStatus, updatedAt, linkedArticleId: article._id,
+        } });
+      } catch (e) {
+        return communityHandoff.handoffError(res, e);
+      }
     }
     const submission = await CommunitySubmission.findById(id);
     if (!submission) return res.status(404).json({ ok: false, message: 'Not found' });
     const prevStatus = submission.status;
-    if (status === 'APPROVED') {
-      submission.status = 'APPROVED';
-      submission.rejectReason = undefined;
-    } else if (status === 'REJECTED') {
-      submission.status = 'REJECTED';
-      submission.rejectReason = rejectReason || 'Not specified';
-    }
+    submission.status = 'REJECTED';
+    submission.rejectReason = rejectReason || 'Not specified';
     await submission.save();
 
     // Contributor network stats sync (best-effort)
@@ -450,7 +458,7 @@ module.exports = router;
 
 // Settings: Community Reporter portal enable/disable
 router.get('/settings/community-reporter', requireAdminAuth, getCommunityReporterSettings);
-router.put('/settings/community-reporter', requireAdminAuth, updateCommunityReporterSettings);
+router.put('/settings/community-reporter', requireFounderOnly, updateCommunityReporterSettings);
 
 // GET /api/admin/community/reporter-contacts
 router.get('/reporter-contacts', requireQueueAccess, adminListReporterContacts);

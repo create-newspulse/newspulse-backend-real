@@ -245,48 +245,132 @@ test('bulk media usage applies the media policy while preserving authorized resp
   }
 });
 
-test('settings, editorial mutations and CRM writes retain their registered signed-auth guards', async () => {
-  const cases = [
-    ['../routes/adminCommunity', 'get', '/settings/community-reporter'],
-    ['../routes/adminCommunity', 'put', '/settings/community-reporter'],
-    ['../routes/adminCommunity', 'patch', '/submissions/:id/status'],
-    ['../routes/adminCommunity', 'patch', '/youth-pulse/submissions/:id/editorial'],
-    ['../routes/adminCommunityReporter', 'post', '/submissions/:id/decision'],
-    ['../routes/adminCommunityReporter', 'post', '/stories/:storyId/restore'],
-    ['../routes/adminContributorNetwork.routes', 'post', '/profiles/:profileId/notes'],
-    ['../routes/adminContributorNetwork.routes', 'post', '/profiles/:profileId/tasks'],
-  ];
-  for (const [modulePath, method, routePath] of cases) {
-    const router = require(modulePath);
-    const registration = router.stack.find(layer => layer.route?.path === routePath && layer.route.methods[method]);
-    assert.ok(registration, routePath);
-    const middleware = registration.route.stack.slice(0, -1).map(layer => layer.handle);
-    assert.ok(middleware.includes(requireAdminAuth), routePath);
-    const fixture = express();
-    fixture[method](routePath, ...middleware, (req, res) => res.json({ reachedHandler: true, role: req.admin.role }));
-    const endpoint = routePath.replace(/:[^/]+/g, '507f1f77bcf86cd799439022');
-    assert.equal((await request(fixture)[method](endpoint)).status, 401, routePath);
-    const response = await request(fixture)[method](endpoint).auth(signedToken('editor'), { type: 'bearer' });
-    assert.equal(response.status, 200, routePath);
-    assert.deepEqual(response.body, { reachedHandler: true, role: 'editor' });
+const { requireQueueAccess, requireQueueManagement, requireQueueFounder } = require('../middleware/communityReporterAccess');
+const settingVariants = [
+  require('../newspulse-backend-real-main/routes/adminSettings'),
+  require('../newspulse-backend-real-main/routes/adminSettings/communityReporterSettings'),
+  require('../routes/communityReporterSettings'),
+];
+
+function registeredStack(router, method, path) {
+  const hits = router.stack.filter(({ route }) => route?.path === path && route.methods[method]);
+  assert.equal(hits.length, 1, method + ' ' + path);
+  return hits[0].route.stack.map(layer => layer.handle);
+}
+
+test('Community Reporter: private and editorial routes retain the applicable queue/role guard across routers', () => {
+  const review = require('../routes/adminCommunityReporter');
+  const community = require('../routes/adminCommunity');
+  const network = require('../routes/adminContributorNetwork.routes');
+  const contacts = require('../newspulse-backend-real-main/routes/communityAdminContacts');
+  const journalists = require('../routes/admin/journalistsAdmin');
+  for (const router of [review, community, network, contacts, journalists]) {
+    for (const { route } of router.stack.filter(layer => layer.route)) {
+      let expected = requireQueueAccess;
+      if (router === community && route.path === '/settings/community-reporter') expected = route.methods.get ? requireAdminAuth : requireFounderAuth;
+      else if (router === review && route.path === '/submissions/:id/reporter-feedback') expected = requireFounderAuth;
+      else if (!route.methods.get) {
+        const management = router === contacts || router === journalists
+          || (router === community && route.path === '/youth-pulse/contributors/:id')
+          || (router === network && ['/backfill', '/merge/suggestions/run'].includes(route.path))
+          || (router === review && (/^\/(contacts|stories|reporters|journalist-applications)\//.test(route.path)
+            || /^\/submissions\/:id\/(soft-delete|trash|restore|withdraw|permanent|permanent-delete|delete|hard-delete)$/.test(route.path)));
+        if (management) expected = requireQueueManagement;
+      }
+      assert.equal(route.stack[0].handle, expected, Object.keys(route.methods) + ' ' + route.path);
+    }
+  }
+  const mixed = require('../routes/journalists');
+  const stories = require('../routes/communityStories');
+  assert.equal(registeredStack(mixed, 'get', '/admin/community/journalist-applications')[0], requireQueueAccess);
+  for (const action of ['verify', 'reject']) {
+    assert.equal(registeredStack(mixed, 'post', `/admin/community/journalists/:reporterId/${action}`)[0], requireQueueManagement);
+  }
+  assert.equal(registeredStack(stories, 'get', '/stories/my')[0], requireQueueAccess);
+  assert.equal(registeredStack(stories, 'post', '/stories/:id/withdraw')[0], requireQueueFounder);
+  const admin = require('../routes/admin');
+  for (const path of ['/reporters', '/community/reporters', '/community/stats']) {
+    assert.equal(registeredStack(admin, 'get', path)[0], requireQueueAccess);
+  }
+  for (const settings of settingVariants) {
+    for (const { route } of settings.stack.filter(layer => layer.route?.path === '/settings/community-reporter')) {
+      assert.equal(route.stack[0].handle, route.methods.get ? requireAdminAuth : requireFounderAuth);
+    }
   }
 });
 
-test('all internal GET registrations retain queue access while unrelated writes retain prior guards', async () => {
-  const modules = ['../routes/adminCommunity', '../routes/adminCommunityReporter', '../routes/adminContributorNetwork.routes'];
-  for (const modulePath of modules) {
-    for (const layer of require(modulePath).stack.filter(entry => entry.route)) {
-      const route = layer.route;
-      if (route.methods.get && route.path !== '/settings/community-reporter') {
-        const fixture = express();
-        fixture.get(route.path, ...route.stack.slice(0, -1).map(entry => entry.handle), (_req, res) => res.json({ reachedHandler: true }));
-        const endpoint = route.path.replace(/:[^/]+/g, '507f1f77bcf86cd799439022');
-        assert.equal((await request(fixture).get(endpoint).auth(signedToken('editor'), { type: 'bearer' })).status, 403, modulePath + route.path);
-        assert.equal((await request(fixture).get(endpoint).auth(signedToken(), { type: 'bearer' })).status, 200, modulePath + route.path);
-      } else {
-        const previousGuard = require('../middleware/adminAuth').requireFounderOrAdmin;
-        assert.ok(route.stack.some(entry => entry.handle === requireAdminAuth || entry.handle === previousGuard), modulePath + route.path);
-      }
+test('Community Reporter: direct mounts and destructive aliases retain canonical guards and controllers', () => {
+  const c = require('../controllers/communityReporterController');
+  const review = require('../routes/adminCommunityReporter');
+  for (const base of ['/api/admin/community', '/admin-api/admin/community', '/admin-api/api/admin/community', '/admin/community']) {
+    const desk = `${base}/my-stories`;
+    assert.equal(registeredStack(backend._router, 'get', desk)[0], requireQueueAccess);
+    assert.equal(registeredStack(backend._router, 'get', `${base}/contributors`)[0], requireQueueAccess);
+    for (const [method, suffix, handler] of [
+      ['delete', '', c.deleteCommunityReporterStory], ['post', '/delete', c.deleteCommunityReporterStory],
+      ['patch', '/delete', c.deleteCommunityReporterStory], ['post', '/restore', c.restoreCommunityReporterStory],
+      ['patch', '/restore', c.restoreCommunityReporterStory], ['delete', '/permanent', c.permanentDeleteCommunityReporterStory],
+      ['post', '/permanent-delete', c.permanentDeleteCommunityReporterStory],
+    ]) {
+      assert.deepEqual(registeredStack(backend._router, method, `${desk}/:storyId${suffix}`), [requireQueueManagement, handler]);
     }
+  }
+  for (const path of ['/community/reporters', '/community/stats', '/community/submissions', '/reporters', '/admin/community/journalist-applications']) {
+    assert.equal(registeredStack(backend._router, 'get', path)[0], requireQueueAccess);
+  }
+  for (const prefix of ['/api/admin/community', '/admin-api/community', '/admin/community']) {
+    for (const method of ['post', 'patch']) {
+      assert.deepEqual(registeredStack(backend._router, method, `${prefix}/stories/:id/withdraw`), [requireQueueManagement, c.withdrawCommunityReporterStory]);
+    }
+  }
+  for (const action of ['delete', 'hard-delete', 'permanent-delete']) {
+    assert.deepEqual(registeredStack(review, 'post', `/submissions/:id/${action}`), [requireQueueManagement, c.permanentDeleteCommunityReporterStory]);
+  }
+  assert.deepEqual(registeredStack(review, 'post', '/submissions/:id/trash'), [requireQueueManagement, c.deleteCommunityReporterStory]);
+  assert.deepEqual(registeredStack(review, 'post', '/submissions/:id/restore'), [requireQueueManagement, c.restoreCommunityReporterStory]);
+  // Inspect/interrogate only the input guard, never the decision handler.
+  for (const action of ['decision', 'reject']) {
+    const stack = registeredStack(review, 'post', `/submissions/:id/${action}`);
+    assert.equal(stack.length, 3);
+    assert.equal(stack[0], requireQueueAccess);
+    const refuse = stack[1];
+    for (const input of [{ query: { hard: '1' } }, { body: { hardDelete: true } }, { body: { hard: true } }]) {
+      const res = { status(code) { assert.equal(code, 400); return this; }, json(body) { return body.code; } };
+      assert.equal(refuse(input, res, () => assert.fail('hard deletion must not reach the decision handler')), 'HARD_DELETE_NOT_SUPPORTED');
+    }
+    assert.equal(refuse({}, {}, () => 'ordinary decision'), 'ordinary decision');
+  }
+});
+
+test('Community Reporter: management and CMS withdrawal intersect the module grant with the persisted role', async context => {
+  const previousDb = mongoose.connection.db;
+  mongoose.connection.db = {}; // accountAuthFixture already stubs user/audit I/O and the connection state.
+  context.after(() => { mongoose.connection.db = previousDb; });
+  const user = { _id: '507f1f77bcf86cd799439011', status: 'active', tokenVersion: 0, moduleAccessStates: {} };
+  const policy = { version: 1, modulePolicies: {} };
+  context.mock.method(User, 'findById', () => ({ lean: async () => user }));
+  context.mock.method(require('../models/SiteSettings'), 'findOne', async () => ({ adminModulePolicy: policy }));
+  const guards = [requireQueueAccess, requireQueueManagement, requireQueueFounder];
+  function probe(guard, token) {
+    return new Promise((resolve, reject) => {
+      const req = { method: 'GET', headers: token ? { authorization: `Bearer ${token}` } : {} };
+      const res = { status(code) { this.statusCode = code; return this; }, json() { resolve(this.statusCode); } };
+      Promise.resolve(guard(req, res, err => err ? reject(err) : resolve(200))).catch(reject);
+    });
+  }
+  for (const guard of guards) assert.equal(await probe(guard, null), 401);
+  for (const [role, global, individual, expected] of [
+    ['founder', 'staff_locked', 'disabled', [200, 200, 200]],
+    ['admin', 'available', 'enabled', [200, 200, 403]],
+    ['admin', 'available', 'disabled', [403, 403, 403]],
+    ['admin', 'staff_locked', 'enabled', [403, 403, 403]],
+    ['editor', 'available', 'enabled', [200, 403, 403]],
+    ['editor', 'available', 'disabled', [403, 403, 403]],
+  ]) {
+    user.role = role;
+    policy.modulePolicies.communityReporterQueue = global;
+    user.moduleAccessStates.communityReporterQueue = individual;
+    const token = signedToken(role);
+    for (const [i, guard] of guards.entries()) assert.equal(await probe(guard, token), expected[i], `${role}/${global}/${individual}/${i}`);
   }
 });

@@ -4,7 +4,9 @@ const request = require('supertest');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 
-process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_jwt_secret';
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+test.mock.method(require('dotenv'), 'config', () => ({ parsed: {} }));
 
 const app = require('../server');
 const ReporterContact = require('../models/ReporterContact');
@@ -12,10 +14,15 @@ const ReporterProfile = require('../models/ReporterProfile');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const SiteSettings = require('../models/SiteSettings');
+const staff = {
+  _id: '507f1f77bcf86cd799439011', email: 'directory-admin@example.invalid', role: 'admin',
+  status: 'active', tokenVersion: 0, moduleAccessStates: { communityReporterQueue: 'enabled' },
+};
 
 function makeToken(role = 'admin') {
   return jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role, tokenVersion: 0, type: 'access' },
+    { sub: staff._id, role, tokenVersion: 0, type: 'access' },
     process.env.JWT_SECRET,
     { expiresIn: '1h' }
   );
@@ -23,22 +30,28 @@ function makeToken(role = 'admin') {
 
 function forceMongoReady() {
   const original = mongoose.connection.readyState;
+  const originalDb = mongoose.connection.db;
+  mongoose.connection.db = {};
   mongoose.connection.readyState = 1;
   return () => {
     mongoose.connection.readyState = original;
+    mongoose.connection.db = originalDb;
   };
 }
 
 function stubUserLookups() {
   const originalFindById = User.findById;
   const originalFindOne = User.findOne;
+  const originalPolicy = SiteSettings.findOne;
 
-  User.findById = () => ({ lean: () => Promise.resolve(null) });
+  User.findById = id => ({ lean: async () => String(id) === staff._id ? staff : null });
   User.findOne = () => ({ lean: () => Promise.resolve(null) });
+  SiteSettings.findOne = async () => ({ adminModulePolicy: { version: 1, modulePolicies: { communityReporterQueue: 'available' } } });
 
   return () => {
     User.findById = originalFindById;
     User.findOne = originalFindOne;
+    SiteSettings.findOne = originalPolicy;
   };
 }
 

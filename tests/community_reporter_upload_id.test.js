@@ -34,6 +34,7 @@ const storedFiles = new Map();
 require('../services/reporterIdentityResolution.service');
 require('../routes/adminCommunity');
 require('../routes/adminCommunityReporter');
+const portalRouter = require('../routes/reporterPortal');
 const accountFixture = require('./helpers/accountAuthFixture').accountAuthFixture();
 test.beforeEach((context) => {
   accountFixture.install(context);
@@ -449,12 +450,11 @@ test('provider upload errors fail closed without returning or logging provider d
 test('portal list, detail and summary responses omit private document metadata', async (context) => {
   const record = { _id: '507f1f77bcf86cd799439021', headline: 'Synthetic headline', status: 'NEW', reporterDocumentId: crypto.randomUUID() + '.png', journalistIdFileId: crypto.randomUUID() + '.pdf' };
   const CommunitySubmission = require('../models/CommunitySubmission');
-  context.mock.method(CommunitySubmission, 'find', () => ({ sort: async () => [record] }));
-  context.mock.method(CommunitySubmission, 'findOne', async () => record);
+  context.mock.method(CommunitySubmission, 'find', () => ({ sort: () => ({ lean: async () => [record] }) }));
+  context.mock.method(CommunitySubmission, 'findOne', () => ({ lean: async () => record }));
   context.mock.method(console, 'log', () => {});
-  const router = require('../routes/reporterPortal');
   for (const route of ['/submissions', '/submissions/:id', '/dashboard/summary', '/submissions/stats']) {
-    const handler = router.stack.find(layer => layer.route?.path === route && layer.route.methods.get).route.stack.at(-1).handle;
+    const handler = portalRouter.stack.find(layer => layer.route?.path === route && layer.route.methods.get).route.stack.at(-1).handle;
     const fixture = express();
     fixture.get(route, (req, res) => {
       req.reporterPortal = { reporterId: '507f1f77bcf86cd799439011', email: 'reporter@example.invalid' };

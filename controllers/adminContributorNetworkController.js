@@ -12,6 +12,8 @@ const ReporterBeat = require('../models/ReporterBeat');
 const ReporterCoverage = require('../models/ReporterCoverage');
 const News = require('../models/News');
 const Article = require('../models/Article');
+const { COMMUNITY_REVIEW_LABELS } = require('../services/communitySubmissionWorkflow');
+const { editorialReferenceStages, editorialScope } = require('../services/reporterDraftScope');
 
 const {
   resolveAndAttachForSubmission,
@@ -125,23 +127,35 @@ function mapReporterType({ reporterContact }) {
   return normalizeStrOrNull(reporterContact?.reporterType) || 'community';
 }
 
+// Cohort membership, ordering and summaries must use the same visible intake
+// as the returned rows. Historical profile caches may include private drafts.
+function profilesWithVisibleIntake(filter) {
+  return [
+    { $match: filter },
+    { $lookup: {
+      from: CommunitySubmission.collection.name, localField: '_id', foreignField: 'reporterProfileId',
+      pipeline: [
+        { $match: { ...editorialScope(), isDeleted: { $ne: true } } },
+        { $group: { _id: null, total: { $sum: 1 }, latest: { $max: '$createdAt' } } },
+      ],
+      as: '_intake',
+    } },
+    { $set: { stats: {
+      totalStories: { $ifNull: [{ $arrayElemAt: ['$_intake.total', 0] }, 0] },
+      lastStoryAt: { $ifNull: [{ $arrayElemAt: ['$_intake.latest', 0] }, null] },
+    } } },
+    { $unset: '_intake' },
+  ];
+}
+
 async function aggregateStoryStatsByProfileIds(profileIds) {
   const ids = (profileIds || []).filter((x) => x && mongoose.isValidObjectId(x)).map((x) => new mongoose.Types.ObjectId(String(x)));
   if (!ids.length) return new Map();
 
-  const approvedStatuses = [
-    'approved', 'approve', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app',
-    'published', 'publish', 'published_final',
-  ];
-  const publishedStatuses = ['published', 'publish', 'published_final'];
-  const pendingStatuses = [
-    'new', 'pending', 'under_review', 'underreview', 'ai_reviewed',
-    'pending_founder', 'pending_founder_review', 'pendingfounder', 'pendingfounderreview',
-  ];
-  const rejectedStatuses = ['rejected', 'reject', 'trash', 'discarded', 'archived'];
+  const { approved: approvedStatuses, pending: pendingStatuses, rejected: rejectedStatuses } = COMMUNITY_REVIEW_LABELS;
   const withdrawnStatuses = ['withdrawn'];
 
-  const rows = await CommunitySubmission.aggregate([
+  const pipeline = [
     {
       $match: {
         reporterProfileId: { $in: ids },
@@ -167,12 +181,12 @@ async function aggregateStoryStatsByProfileIds(profileIds) {
         pendingCount: { $sum: { $cond: [{ $in: ['$_statusNorm', pendingStatuses] }, 1, 0] } },
         rejectedCount: { $sum: { $cond: [{ $in: ['$_statusNorm', rejectedStatuses] }, 1, 0] } },
         withdrawnCount: { $sum: { $cond: [{ $in: ['$_statusNorm', withdrawnStatuses] }, 1, 0] } },
-        publishedCount: { $sum: { $cond: [{ $in: ['$_statusNorm', publishedStatuses] }, 1, 0] } },
         lastStoryAt: { $max: '$createdAt' },
       },
     },
-  ]);
-
+  ];
+  const rows = await CommunitySubmission.aggregate(pipeline);
+  await require('../services/communityPublicationCounts').applyGroupedPublicationCounts(CommunitySubmission, pipeline, rows);
   const out = new Map();
   for (const r of rows || []) {
     const id = r && r._id ? String(r._id) : null;
@@ -183,7 +197,7 @@ async function aggregateStoryStatsByProfileIds(profileIds) {
       pendingCount: Number(r.pendingCount || 0),
       rejectedCount: Number(r.rejectedCount || 0),
       withdrawnCount: Number(r.withdrawnCount || 0),
-      publishedCount: Number(r.publishedCount || 0),
+      publishedCount: Number(r.publishedStories || 0),
       lastStoryAt: r.lastStoryAt || null,
     });
   }
@@ -196,6 +210,7 @@ async function aggregateNotesAndLastActivity(profileIds) {
 
   const rows = await ReporterActivityLog.aggregate([
     { $match: { profileId: { $in: ids } } },
+    ...editorialReferenceStages(CommunitySubmission.collection.name, '$metadata.submissionId', true),
     {
       $group: {
         _id: '$profileId',
@@ -318,35 +333,33 @@ async function getReporterDirectory(req, res) {
       baseFilter.status = { $nin: ['archived', 'banned', 'deleted', 'removed', 'blocked', 'suspended', 'revoked'] };
     }
 
+    const now = new Date();
+    const monthStart = startOfUtcMonth(now);
     const skip = (page - 1) * limit;
-    const [total, summaryArr] = await Promise.all([
-      ReporterProfile.countDocuments(baseFilter),
-      ReporterProfile.aggregate([
-        { $match: baseFilter },
-        {
-          $group: {
-            _id: null,
-            totalReporters: { $sum: 1 },
-            verified: { $sum: { $cond: [{ $in: ['$verificationTier', ['trusted_local', 'verified_journalist']] }, 1, 0] } },
-            missingPhone: { $sum: { $cond: [{ $in: ['missing_phone', '$flags'] }, 1, 0] } },
-            missingLocation: { $sum: { $cond: [{ $in: ['missing_location', '$flags'] }, 1, 0] } },
-            lastSubmissionAt: { $max: '$stats.lastStoryAt' },
-            newestReporterAt: { $max: '$createdAt' },
-          },
-        },
-      ]),
+    const allowFallback = skip > 0 && !hasRealDirectoryFilters(effectiveFilters);
+    const sort = { $sort: { 'stats.lastStoryAt': -1, createdAt: -1, _id: 1 } };
+    const [pageData] = await ReporterProfile.aggregate([
+      ...profilesWithVisibleIntake(baseFilter),
+      { $facet: {
+        summary: [{ $group: {
+          _id: null, totalReporters: { $sum: 1 },
+          verified: { $sum: { $cond: [{ $in: ['$verificationTier', ['trusted_local', 'verified_journalist']] }, 1, 0] } },
+          missingPhone: { $sum: { $cond: [{ $in: ['missing_phone', { $ifNull: ['$flags', []] }] }, 1, 0] } },
+          missingLocation: { $sum: { $cond: [{ $in: ['missing_location', { $ifNull: ['$flags', []] }] }, 1, 0] } },
+          activeThisMonth: { $sum: { $cond: [{ $gte: ['$stats.lastStoryAt', monthStart] }, 1, 0] } },
+          newThisMonth: { $sum: { $cond: [{ $gte: ['$createdAt', monthStart] }, 1, 0] } },
+          lastSubmissionAt: { $max: '$stats.lastStoryAt' },
+        } }],
+        items: [sort, { $skip: skip }, { $limit: limit }],
+        ...(allowFallback ? { firstPage: [sort, { $limit: limit }] } : {}),
+      } },
     ]);
-
-    const hasRealFilters = hasRealDirectoryFilters(effectiveFilters);
-    const shouldFallbackToFirstPage = !hasRealFilters && total > 0 && skip >= total;
+    const summaryBase = pageData.summary[0];
+    const total = Number(summaryBase?.totalReporters || 0);
+    const shouldFallbackToFirstPage = allowFallback && total > 0 && skip >= total;
     const effectivePage = shouldFallbackToFirstPage ? 1 : page;
     const effectiveSkip = shouldFallbackToFirstPage ? 0 : skip;
-
-    const profiles = await ReporterProfile.find(baseFilter)
-      .sort({ 'stats.lastStoryAt': -1, createdAt: -1 })
-      .skip(effectiveSkip)
-      .limit(limit)
-      .lean();
+    const profiles = shouldFallbackToFirstPage ? pageData.firstPage : pageData.items;
 
     const profileIds = (profiles || []).map((p) => (p && p._id ? String(p._id) : null)).filter(Boolean);
 
@@ -372,44 +385,22 @@ async function getReporterDirectory(req, res) {
       if (rc && rc._id) reporterContactsById.set(String(rc._id), rc);
     }
 
-    const now = new Date();
-    const monthStart = startOfUtcMonth(now);
-
-    const summaryBase = Array.isArray(summaryArr) && summaryArr[0] ? summaryArr[0] : null;
     const summary = {
       totalReporters: Number(summaryBase?.totalReporters || 0),
       verified: Number(summaryBase?.verified || 0),
       missingPhone: Number(summaryBase?.missingPhone || 0),
       missingLocation: Number(summaryBase?.missingLocation || 0),
-      activeThisMonth: 0,
-      newThisMonth: 0,
+      activeThisMonth: Number(summaryBase?.activeThisMonth || 0),
+      newThisMonth: Number(summaryBase?.newThisMonth || 0),
       lastSubmissionAt: summaryBase?.lastSubmissionAt || null,
       asOf: now,
     };
-
-    // More precise calendar-month counts based on profile fields (indexed).
-    try {
-      const [activeThisMonth, newThisMonth] = await Promise.all([
-        ReporterProfile.countDocuments({ ...baseFilter, 'stats.lastStoryAt': { $gte: monthStart } }),
-        ReporterProfile.countDocuments({ ...baseFilter, createdAt: { $gte: monthStart } }),
-      ]);
-      summary.activeThisMonth = Number(activeThisMonth || 0);
-      summary.newThisMonth = Number(newThisMonth || 0);
-    } catch (_) {}
 
     const items = (profiles || []).map((p) => {
       const profileId = p && p._id ? String(p._id) : null;
       const rc = p && p.reporterContactId ? reporterContactsById.get(String(p.reporterContactId)) : null;
 
-      const story = storyStatsMap.get(profileId) || {
-        storyCount: Number(p?.stats?.totalStories || 0),
-        approvedCount: Number(p?.stats?.approvedStories || 0),
-        pendingCount: Number(p?.stats?.pendingStories || 0),
-        rejectedCount: Number(p?.stats?.rejectedStories || 0),
-        withdrawnCount: Number(p?.stats?.withdrawnStories || 0),
-        publishedCount: Number(p?.stats?.publishedStories || 0),
-        lastStoryAt: p?.stats?.lastStoryAt || null,
-      };
+      const story = storyStatsMap.get(profileId) || {};
 
       const email = normalizeStrOrNull(p?.primaryEmail) || normalizeStrOrNull(rc?.email);
       const phone = normalizeStrOrNull(p?.primaryPhone) || normalizeStrOrNull(rc?.phoneFull);
@@ -539,11 +530,12 @@ async function listProfilesByFlag(req, res, flag) {
     const skip = (page - 1) * limit;
 
     const [items, total] = await Promise.all([
-      ReporterProfile.find({ mergedIntoProfileId: null, flags: flag }).sort({ 'stats.lastStoryAt': -1 }).skip(skip).limit(limit).lean(),
+      ReporterProfile.aggregate([...profilesWithVisibleIntake({ mergedIntoProfileId: null, flags: flag }),
+        { $sort: { 'stats.lastStoryAt': -1, _id: 1 } }, { $skip: skip }, { $limit: limit }]),
       ReporterProfile.countDocuments({ mergedIntoProfileId: null, flags: flag }),
     ]);
 
-    return res.status(200).json({ ok: true, items, total, page, limit });
+    return res.status(200).json({ ok: true, items: await withLivePublicationCounts(items), total, page, limit });
   } catch (e) {
     console.error('[contributor-network][queue] failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load queue' });
@@ -566,6 +558,16 @@ async function queueMissingLocation(req, res) {
   return listProfilesByFlag(req, res, 'missing_location');
 }
 
+async function withLivePublicationCounts(items) {
+  const stats = await aggregateStoryStatsByProfileIds(items.map(p => p._id));
+  return items.map(p => {
+    const live = stats.get(String(p._id)) || {};
+    return { ...p, stats: { totalStories: live.storyCount || 0, approvedStories: live.approvedCount || 0,
+      pendingStories: live.pendingCount || 0, rejectedStories: live.rejectedCount || 0,
+      withdrawnStories: live.withdrawnCount || 0, publishedStories: live.publishedCount || 0, lastStoryAt: live.lastStoryAt || null } };
+  });
+}
+
 async function listInactiveContributors(req, res) {
   try {
     if (!isDbReady()) return res.status(503).json({ ok: false, message: 'Database not connected' });
@@ -577,21 +579,15 @@ async function listInactiveContributors(req, res) {
     const limit = Math.min(Math.max(parseIntSafe(req.query.limit, 50), 1), 200);
     const skip = (page - 1) * limit;
 
-    const filter = {
-      mergedIntoProfileId: null,
-      status: { $in: ['active', 'inactive'] },
-      $or: [
-        { 'stats.lastStoryAt': { $lt: cutoff } },
-        { 'stats.lastStoryAt': null },
-      ],
-    };
-
-    const [items, total] = await Promise.all([
-      ReporterProfile.find(filter).sort({ 'stats.lastStoryAt': 1 }).skip(skip).limit(limit).lean(),
-      ReporterProfile.countDocuments(filter),
+    const [{ items, counts }] = await ReporterProfile.aggregate([
+      ...profilesWithVisibleIntake({ mergedIntoProfileId: null, status: { $in: ['active', 'inactive'] } }),
+      { $match: { $or: [{ 'stats.lastStoryAt': { $lt: cutoff } }, { 'stats.lastStoryAt': null }] } },
+      { $facet: { items: [{ $sort: { 'stats.lastStoryAt': 1, _id: 1 } }, { $skip: skip }, { $limit: limit }],
+        counts: [{ $count: 'total' }] } },
     ]);
+    const total = counts[0]?.total || 0;
 
-    return res.status(200).json({ ok: true, cutoff, days, items, total, page, limit });
+    return res.status(200).json({ ok: true, cutoff, days, items: await withLivePublicationCounts(items), total, page, limit });
   } catch (e) {
     console.error('[contributor-network][inactive] failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load inactive contributors' });
@@ -607,11 +603,11 @@ async function highContributionUnverified(req, res) {
     const filter = {
       mergedIntoProfileId: null,
       verificationTier: { $nin: ['verified_journalist', 'trusted_local'] },
-      'stats.totalStories': { $gte: minStories },
     };
 
-    const items = await ReporterProfile.find(filter).sort({ 'stats.totalStories': -1 }).limit(200).lean();
-    return res.status(200).json({ ok: true, minStories, items });
+    const items = await ReporterProfile.aggregate([...profilesWithVisibleIntake(filter),
+      { $match: { 'stats.totalStories': { $gte: minStories } } }, { $sort: { 'stats.totalStories': -1, _id: 1 } }, { $limit: 200 }]);
+    return res.status(200).json({ ok: true, minStories, items: await withLivePublicationCounts(items) });
   } catch (e) {
     console.error('[contributor-network][high-contribution-unverified] failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load contributors' });
@@ -631,8 +627,9 @@ async function topContributors(req, res) {
     if (state) filter['location.stateProvince'] = state;
     if (country) filter['location.country'] = country;
 
-    const items = await ReporterProfile.find(filter).sort({ 'stats.totalStories': -1 }).limit(200).lean();
-    return res.status(200).json({ ok: true, items });
+    const items = await ReporterProfile.aggregate([...profilesWithVisibleIntake(filter),
+      { $sort: { 'stats.totalStories': -1, _id: 1 } }, { $limit: 200 }]);
+    return res.status(200).json({ ok: true, items: await withLivePublicationCounts(items) });
   } catch (e) {
     console.error('[contributor-network][top] failed', e?.message || e);
     return res.status(500).json({ ok: false, message: 'Failed to load top contributors' });
@@ -955,7 +952,10 @@ async function profileDebug(req, res) {
 
     const [submissionCount, linkCount, recentSubs] = await Promise.all([
       CommunitySubmission.countDocuments({ reporterProfileId: profileId }),
-      ReporterStoryLink.countDocuments({ profileId }),
+      ReporterStoryLink.aggregate([
+        { $match: { profileId: new mongoose.Types.ObjectId(profileId) } },
+        ...editorialReferenceStages(CommunitySubmission.collection.name, '$submissionId'), { $count: 'n' },
+      ]),
       CommunitySubmission.find({ reporterProfileId: profileId })
         .sort({ createdAt: -1 })
         .limit(50)
@@ -994,10 +994,10 @@ async function profileDebug(req, res) {
 
     return res.status(200).json({
       ok: true,
-      profile,
+      profile: (await withLivePublicationCounts([profile]))[0],
       storyCounts: {
         submissionsByProfileId: submissionCount,
-        reporterStoryLinks: linkCount,
+        reporterStoryLinks: linkCount[0]?.n || 0,
       },
       identityResolution: {
         recentSubmissionMethods: Object.fromEntries(Array.from(methods.entries()).sort((a, b) => b[1] - a[1])),

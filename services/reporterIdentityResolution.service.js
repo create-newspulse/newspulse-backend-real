@@ -8,6 +8,8 @@ const ReporterCoverage = require('../models/ReporterCoverage');
 const ReporterStoryLink = require('../models/ReporterStoryLink');
 const ReporterActivityLog = require('../models/ReporterActivityLog');
 const ReporterMergeQueue = require('../models/ReporterMergeQueue');
+const { COMMUNITY_REVIEW_LABELS } = require('./communitySubmissionWorkflow');
+const { privateDraft } = require('./reporterDraftScope');
 
 const {
   normalizeEmailForIdentity,
@@ -140,8 +142,7 @@ function classifySubmissionStatus(status) {
   // Withdrawn (separate bucket)
   if (s === 'withdrawn') return 'withdrawn';
 
-  // Rejected/removed-like
-  if (s === 'rejected' || s === 'reject' || s === 'trash' || s === 'deleted' || s === 'discarded' || s === 'archived') {
+  if (COMMUNITY_REVIEW_LABELS.rejected.includes(s)) {
     return 'rejected';
   }
 
@@ -156,17 +157,7 @@ async function recomputeReporterProfileStoryStats(profileId, { reason } = {}) {
     const pid = String(profileId).trim();
     if (!mongoose.isValidObjectId(pid)) return { ok: false, reason: 'invalid-profileId' };
 
-    const approvedStatuses = [
-      'approved', 'approve', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app',
-      // treat published as approved for the approved counter
-      'published', 'publish', 'published_final',
-    ];
-    const publishedStatuses = ['published', 'publish', 'published_final'];
-    const pendingStatuses = [
-      'new', 'pending', 'under_review', 'underreview', 'ai_reviewed',
-      'pending_founder', 'pending_founder_review', 'pendingfounder', 'pendingfounderreview',
-    ];
-    const rejectedStatuses = ['rejected', 'reject', 'trash', 'discarded', 'archived'];
+    const { approved: approvedStatuses, pending: pendingStatuses, rejected: rejectedStatuses } = COMMUNITY_REVIEW_LABELS;
     const withdrawnStatuses = ['withdrawn'];
 
     const match = {
@@ -195,7 +186,6 @@ async function recomputeReporterProfileStoryStats(profileId, { reason } = {}) {
           pendingStories: { $sum: { $cond: [{ $in: ['$_statusNorm', pendingStatuses] }, 1, 0] } },
           rejectedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', rejectedStatuses] }, 1, 0] } },
           withdrawnStories: { $sum: { $cond: [{ $in: ['$_statusNorm', withdrawnStatuses] }, 1, 0] } },
-          publishedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', publishedStatuses] }, 1, 0] } },
           lastStoryAt: { $max: '$createdAt' },
         },
       },
@@ -207,7 +197,7 @@ async function recomputeReporterProfileStoryStats(profileId, { reason } = {}) {
     const pendingStories = Number(agg?.pendingStories || 0);
     const rejectedStories = Number(agg?.rejectedStories || 0);
     const withdrawnStories = Number(agg?.withdrawnStories || 0);
-    const publishedStories = Number(agg?.publishedStories || 0);
+    const publishedStories = await require('./communityPublicationCounts').countPublishedSubmissions(CommunitySubmission, match);
     const lastStoryAt = agg?.lastStoryAt || null;
 
     let lastStoryTitle = null;
@@ -568,6 +558,7 @@ function shouldForceRelinkSubmission(submission) {
 
 async function attachSubmissionToReporterProfile(submission, resolveResult, { req, force = false } = {}) {
   if (!submission || !submission._id) return { ok: false, reason: 'missing-submission' };
+  if (privateDraft(submission)) return { ok: false, reason: 'unsubmitted' };
   if (!resolveResult || !resolveResult.profile || !resolveResult.profile._id) return { ok: false, reason: 'missing-profile' };
   if (!isDbReady()) return { ok: false, reason: 'db-not-ready' };
 
@@ -685,6 +676,7 @@ function identityInputFromSubmission(submission) {
 async function resolveAndAttachForSubmission(submission, { req, force = false, forceIfPlaceholder = false } = {}) {
   try {
     if (!submission) return { ok: false, reason: 'missing-submission' };
+    if (privateDraft(submission)) return { ok: false, reason: 'unsubmitted' };
     const shouldForce = force || (forceIfPlaceholder ? shouldForceRelinkSubmission(submission) : false);
     const input = identityInputFromSubmission(submission);
     const resolveResult = await resolveOrCreateReporterProfile(input);

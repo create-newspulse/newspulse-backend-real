@@ -1,12 +1,11 @@
 const express = require('express');
 // Use middleware from root workspace (one level above nested project)
-const { requireAdminModule, requireFounderOrAdmin } = require('../../middleware/adminAuth');
-const requireAdminAuth = requireAdminModule('communityReporterQueue');
+const { requireQueueAccess, requireQueueManagement } = require('../../middleware/communityReporterAccess');
 const {
   safeDecodeURIComponent,
   normalizeEmail,
   findReporterContactByIdentifier,
-  deriveReporterStatsFromSubmissionsByEmail,
+  deriveReporterDirectoryStats,
 } = require('../../services/reporterLookup.service');
 const {
   adminListReporterContacts,
@@ -27,39 +26,39 @@ const router = express.Router();
 
 // Deprecated compatibility aliases for older admin builds.
 // Canonical family remains /api/admin/community-reporter/contacts/*.
-router.get('/reporter-contacts', requireAdminAuth, adminListReporterContacts);
-router.get('/reporter-contacts/removed', requireAdminAuth, listHiddenReporterContacts);
-router.get('/reporter-contacts/:id', requireAdminAuth, getReporterContactDetail);
-router.get('/reporter-contacts/:id/profile', requireAdminAuth, getReporterContactProfile);
-router.get('/reporter-contacts/:id/stories', requireAdminAuth, adminListReporterContactStories);
-router.post('/reporter-contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.put('/reporter-contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.patch('/reporter-contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.delete('/reporter-contacts/:id/hide', requireFounderOrAdmin, hideReporterContact);
-router.post('/reporter-contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.put('/reporter-contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.patch('/reporter-contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.delete('/reporter-contacts/:id/remove', requireFounderOrAdmin, hideReporterContact);
-router.post('/reporter-contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.put('/reporter-contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.patch('/reporter-contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.delete('/reporter-contacts/:id/remove-from-directory', requireFounderOrAdmin, hideReporterContact);
-router.post('/reporter-contacts/bulk-hide', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/reporter-contacts/bulk-remove', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/reporter-contacts/bulk-remove-from-directory', requireFounderOrAdmin, bulkDeleteReporterContacts);
-router.post('/reporter-contacts/bulk-restore', requireFounderOrAdmin, bulkRestoreReporterContacts);
-router.post('/reporter-contacts/bulk-delete', requireFounderOrAdmin, bulkPermanentlyDeleteReporterContacts);
-router.post('/reporter-contacts/bulk-permanent-delete', requireFounderOrAdmin, bulkPermanentlyDeleteReporterContacts);
+router.get('/reporter-contacts', requireQueueAccess, adminListReporterContacts);
+router.get('/reporter-contacts/removed', requireQueueAccess, listHiddenReporterContacts);
+router.get('/reporter-contacts/:id', requireQueueAccess, getReporterContactDetail);
+router.get('/reporter-contacts/:id/profile', requireQueueAccess, getReporterContactProfile);
+router.get('/reporter-contacts/:id/stories', requireQueueAccess, adminListReporterContactStories);
+router.post('/reporter-contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.put('/reporter-contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.patch('/reporter-contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.delete('/reporter-contacts/:id/hide', requireQueueManagement, hideReporterContact);
+router.post('/reporter-contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.put('/reporter-contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.patch('/reporter-contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.delete('/reporter-contacts/:id/remove', requireQueueManagement, hideReporterContact);
+router.post('/reporter-contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.put('/reporter-contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.patch('/reporter-contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.delete('/reporter-contacts/:id/remove-from-directory', requireQueueManagement, hideReporterContact);
+router.post('/reporter-contacts/bulk-hide', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/reporter-contacts/bulk-remove', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/reporter-contacts/bulk-remove-from-directory', requireQueueManagement, bulkDeleteReporterContacts);
+router.post('/reporter-contacts/bulk-restore', requireQueueManagement, bulkRestoreReporterContacts);
+router.post('/reporter-contacts/bulk-delete', requireQueueManagement, bulkPermanentlyDeleteReporterContacts);
+router.post('/reporter-contacts/bulk-permanent-delete', requireQueueManagement, bulkPermanentlyDeleteReporterContacts);
 
-router.get('/contributors/:id', requireAdminAuth, getReporterContactDetail);
-router.get('/contributors/:id/profile', requireAdminAuth, getReporterContactProfile);
-router.get('/contributors/:id/stories', requireAdminAuth, adminListReporterContactStories);
-router.get('/reporters/:id', requireAdminAuth, getReporterContactDetail);
-router.get('/reporters/:id/profile', requireAdminAuth, getReporterContactProfile);
-router.get('/reporters/:id/stories', requireAdminAuth, adminListReporterContactStories);
+router.get('/contributors/:id', requireQueueAccess, getReporterContactDetail);
+router.get('/contributors/:id/profile', requireQueueAccess, getReporterContactProfile);
+router.get('/contributors/:id/stories', requireQueueAccess, adminListReporterContactStories);
+router.get('/reporters/:id', requireQueueAccess, getReporterContactDetail);
+router.get('/reporters/:id/profile', requireQueueAccess, getReporterContactProfile);
+router.get('/reporters/:id/stories', requireQueueAccess, adminListReporterContactStories);
 
 // List stories for a single reporter (stub)
-router.get('/reporter-stories', requireAdminAuth, async (req, res) => {
+router.get('/reporter-stories', requireQueueAccess, async (req, res) => {
   try {
     const reporterKey = String(req.query.reporterKey || '').trim();
     if (!reporterKey) {
@@ -74,7 +73,7 @@ router.get('/reporter-stories', requireAdminAuth, async (req, res) => {
 
 // GET /api/admin/community/reporter-directory/lookup?identifier=EMAIL_OR_ID
 // This router is mounted by the top-level server under /api/admin/community.
-router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
+router.get('/reporter-directory/lookup', requireQueueAccess, async (req, res) => {
   const debug = process.env.COMMUNITY_REPORTER_DEBUG_LOOKUP === '1';
   try {
     const raw = (req.query && (req.query.identifier || req.query.email || req.query.q)) || '';
@@ -89,7 +88,7 @@ router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
     const emailFromContact = contact && contact.email ? normalizeEmail(contact.email) : null;
     const emailFromIdentifier = decoded.includes('@') ? normalizeEmail(decoded) : null;
     const emailForStats = emailFromContact || emailFromIdentifier;
-    const derived = emailForStats ? await deriveReporterStatsFromSubmissionsByEmail(emailForStats) : null;
+    const derived = await deriveReporterDirectoryStats(emailForStats, contact?._id);
 
     const emptyStats = {
       totalStories: 0,
@@ -116,7 +115,7 @@ router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
       status: contact && contact.status ? String(contact.status) : null,
     };
 
-    const stats = (derived && derived.stats) ? derived.stats : (contact && contact.stats ? contact.stats : emptyStats);
+    const stats = derived?.stats || emptyStats;
 
     if (debug) {
       console.log('[nested][admin][reporter-directory][lookup]', {
@@ -155,7 +154,7 @@ router.get('/reporter-directory/lookup', requireAdminAuth, async (req, res) => {
 
 // GET /api/admin/community/reporter-directory/unified
 // Returns a unified reporter-centric dataset (one-person-one-profile) with story counts + activity summaries.
-router.get('/reporter-directory/unified', requireAdminAuth, getReporterDirectory);
+router.get('/reporter-directory/unified', requireQueueAccess, getReporterDirectory);
 
 module.exports = router;
 
@@ -221,4 +220,4 @@ async function handleJournalistApplications(req, res) {
 }
 
 // Primary path expected by admin panel
-router.get('/journalist-applications', requireAdminAuth, handleJournalistApplications);
+router.get('/journalist-applications', requireQueueAccess, handleJournalistApplications);

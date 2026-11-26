@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const News = require('../models/News');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const { readCommunityStoryLanguage } = require('../middleware/lang');
 const {
   COMMUNITY_REPORTER_CATEGORIES,
   extractSubmissionAttachments,
@@ -9,8 +10,7 @@ const {
   normalizeCommunityReporterCategory,
   normalizeWorkflowStatus,
 } = require('../services/communitySubmissionWorkflow');
-let requireAdminAuth = (_req, _res, next) => next();
-try { ({ requireAdminAuth } = require('../middleware/adminAuth')); } catch (_) {}
+const { requireQueueAccess, requireQueueFounder } = require('../middleware/communityReporterAccess');
 
 const router = express.Router();
 
@@ -33,7 +33,7 @@ async function fetchSubmissionMap(ids) {
 }
 
 // GET /api/community/stories/my
-router.get('/stories/my', requireAdminAuth, async (req, res) => {
+router.get('/stories/my', requireQueueAccess, async (req, res) => {
   try {
     // Toggle: My Stories portal availability
     try {
@@ -120,7 +120,9 @@ router.get('/stories/my', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/community/stories/:id/withdraw (optional)
-router.post('/stories/:id/withdraw', requireAdminAuth, async (req, res) => {
+// Unlike withdrawing a submission, this legacy action can archive a published
+// CMS article. Queue management alone is not unpublish authority.
+router.post('/stories/:id/withdraw', requireQueueFounder, async (req, res) => {
   try {
     const { id } = req.params;
     if (!mongoose.isValidObjectId(id)) {
@@ -163,7 +165,7 @@ module.exports = router;
 
 // --- Submit a community/journalist story ---
 // POST /api/community/stories/submit
-router.post('/stories/submit', async (req, res) => {
+router.post('/stories/submit', readCommunityStoryLanguage, async (req, res) => {
   try {
     // Enforce global toggles on submissions
     try {
@@ -259,6 +261,7 @@ router.post('/stories/submit', async (req, res) => {
     // Create submission document; force pending in safe mode
     const submission = await CommunitySubmission.create({
       reporterName: normalizedName,
+      originalLanguage: req.communityStoryLanguage,
       reporterEmail: normalizedEmail,
       name: normalizedName,
       email: normalizedEmail,
@@ -293,22 +296,17 @@ router.post('/stories/submit', async (req, res) => {
     } catch (_) {}
 
     const referenceId = submission.referenceId || submission.publicId || submission._id.toString();
-    const reporterType = reporterContact && reporterContact.reporterType === 'journalist' ? 'journalist' : 'community';
-    const reporterNameOut = normalizedName || undefined;
-
     return res.status(201).json({
       ok: true,
       message: 'Story submitted successfully.',
       storyId: submission._id.toString(),
       referenceId,
       status: String(submission.status || 'under_review').toLowerCase(),
-      reporterType,
-      reporterName: reporterNameOut,
       desk: submission.desk || null,
       track: submission.track || null,
     });
   } catch (e) {
-    console.error('[COMMUNITY_STORY_SUBMIT][error]', e?.message || e);
+    console.error('[COMMUNITY_STORY_SUBMIT] failed');
     return res.status(500).json({ ok: false, code: 'COMMUNITY_STORY_SUBMIT_FAILED', message: 'Something went wrong while submitting story.' });
   }
 });

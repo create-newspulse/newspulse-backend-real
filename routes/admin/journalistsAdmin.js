@@ -1,5 +1,5 @@
 const express = require('express');
-const { requireAdminAuth } = require('../../middleware/adminAuth');
+const { requireQueueAccess, requireQueueManagement } = require('../../middleware/communityReporterAccess');
 const ReporterContact = require('../../models/ReporterContact');
 const CommunitySubmission = require('../../models/CommunitySubmission');
 const { findReporterContactByIdentifier } = require('../../services/reporterLookup.service');
@@ -7,7 +7,7 @@ const { findReporterContactByIdentifier } = require('../../services/reporterLook
 const router = express.Router();
 
 // GET /api/admin/journalists/applications
-router.get('/journalists/applications', requireAdminAuth, async (req, res) => {
+router.get('/journalists/applications', requireQueueAccess, async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page || '1', 10), 1);
     const limitRaw = Math.max(parseInt(req.query.limit || '20', 10), 1);
@@ -54,7 +54,7 @@ router.get('/journalists/applications', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/admin/journalists/:id/approve
-router.post('/journalists/:id/approve', requireAdminAuth, async (req, res) => {
+router.post('/journalists/:id/approve', requireQueueManagement, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { contact, kind, identifier } = await findReporterContactByIdentifier(id);
@@ -75,7 +75,7 @@ router.post('/journalists/:id/approve', requireAdminAuth, async (req, res) => {
 });
 
 // POST /api/admin/journalists/:id/reject
-router.post('/journalists/:id/reject', requireAdminAuth, async (req, res) => {
+router.post('/journalists/:id/reject', requireQueueManagement, async (req, res) => {
   try {
     const { id } = req.params || {};
     const { contact, kind, identifier } = await findReporterContactByIdentifier(id);

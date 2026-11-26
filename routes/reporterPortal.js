@@ -1,14 +1,20 @@
 const express = require('express');
 const { safeSecurityLog } = require('../lib/securityLog');
 const session = require('express-session');
-const bcrypt = require('bcrypt');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const { createExpressSessionStore } = require('../lib/expressSessionStore');
+const { readCommunityStoryLanguage } = require('../middleware/lang');
 
 const CommunitySubmission = require('../models/CommunitySubmission');
-const OtpToken = require('../models/OtpToken');
+const { ownedSubmissionFilter: buildReporterOwnershipFilter, authenticatedOwnerFields, reporterStoryFields } = require('../services/reporterSubmissionAccess');
+const { allowOwnerDrafts } = require('../services/reporterDraftScope');
+const draftWrite = require('../services/reporterDraftWrite');
+const {
+  PUBLICATION_STATUSES, getCommunityReviewStatus, isPendingReview, matchesReporterStoryFilters,
+  reporterStoryState, resolveCommunityStoryPublications,
+} = require('../services/communityStoryPublication');
 const ReporterContact = require('../models/ReporterContact');
 const ActivityLog = require('../models/ActivityLog');
 const {
@@ -34,38 +40,27 @@ const {
 } = require('../middleware/reporterPortalAuth');
 const {
   createReporterSession,
-  getReporterSessionExpiresIn,
-  isReporterSessionToken,
-  revokeReporterSessionToken,
-  revokeReporterSessionsForReporter,
+  getReporterSessionDurationMs,
+  logoutReporterCredentials,
+  revokeOlderReporterSessions,
 } = require('../services/reporterPortalSessionService');
+const {
+  LOGIN: REPORTER_PORTAL_OTP_PURPOSE, EMAIL_CHANGE: REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE,
+  cancelReporterOtp, getReporterOtp, issueReporterOtp, resolveOtpChallengeStatus, verifyReporterOtpChallenge,
+} = require('../services/reporterPortalOtpService');
+const {
+  canonicalMailbox, currentAccountFilter, findMailboxCandidates, isAccountId, isDbReady, isPortalAccountEnabled, resolveReporterFromEmail,
+} = require('../services/reporterPortalAccount');
 
 const router = express.Router();
 
-const REPORTER_PORTAL_OTP_PURPOSE = 'reporter_portal_login';
-const REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE = 'reporter_portal_email_change';
 const REPORTER_PORTAL_MAIL_SCOPE = REPORTER_OTP_MAIL_SCOPE;
-const OTP_EXPIRY_MS = 10 * 60 * 1000;
-const OTP_CHALLENGE_LOOKBACK_LIMIT = 10;
 const OTP_REQUEST_RATE_LIMIT = { windowMs: 15 * 60 * 1000, maxAttempts: 8 };
 const OTP_VERIFY_RATE_LIMIT = { windowMs: 10 * 60 * 1000, maxAttempts: 10 };
 const REPORTER_AUTH_REQUEST_BURST_WINDOW_MS = 5 * 1000;
-const REPORTER_SESSION_COOKIE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const otpRequestAttempts = new Map();
 const otpVerifyAttempts = new Map();
 const reporterAuthRequestBursts = new Map();
-const REPORTER_EMAIL_LOOKUP_FIELDS = [
-  'reporterEmailNorm',
-  'reporterEmail',
-  'email',
-  'submittedByEmail',
-  'contactEmail',
-  'authorEmail',
-  'contact.email',
-  'reporter.email',
-  'reporterProfile.email',
-  'contributor.email',
-];
 
 function getReporterSessionSecret() {
   return String(process.env.REPORTER_PORTAL_SESSION_SECRET || process.env.REPORTER_SESSION_SECRET || process.env.JWT_SECRET || '').trim();
@@ -162,7 +157,7 @@ function getReporterSessionCookieConfig() {
     sameSite: 'lax',
     secure: false,
     path: '/',
-    maxAge: REPORTER_SESSION_COOKIE_MAX_AGE_MS,
+    maxAge: getReporterSessionDurationMs(),
   };
 }
 
@@ -267,7 +262,8 @@ function syncReporterSessionCookieForRequest(req) {
   cookie.sameSite = secure ? 'none' : 'lax';
   cookie.secure = secure;
   cookie.path = '/';
-  cookie.maxAge = 24 * 60 * 60 * 1000;
+  const deadline = req.session.reporter?.expiresAt || req.session.reporterAuthChallenge?.expiresAt;
+  cookie.maxAge = deadline ? Math.max(0, new Date(deadline).getTime() - Date.now()) : getReporterSessionDurationMs();
 
   if (domain) cookie.domain = domain;
   else delete cookie.domain;
@@ -325,13 +321,11 @@ function buildReporterLoginChallengeToken(challenge) {
     {
       type: 'reporter_portal_login_challenge',
       challengeId: String(challenge?.challengeId || challenge?._id || ''),
-      email: normalizeEmail(challenge?.email) || null,
+      reporterId: String(challenge.reporterId),
       purpose: challenge?.purpose || REPORTER_PORTAL_OTP_PURPOSE,
+      exp: Math.floor(new Date(challenge.expiresAt).getTime() / 1000),
     },
-    secret,
-    {
-      expiresIn: Math.max(1, Math.ceil((new Date(challenge?.expiresAt).getTime() - Date.now()) / 1000)),
-    }
+    secret
   );
 }
 
@@ -343,11 +337,12 @@ function decodeReporterLoginChallengeToken(req) {
   const token = getReporterLoginChallengeToken(req);
   const secret = getReporterSessionSecret();
   if (!token || !secret) return null;
-  const payload = jwt.verify(token, secret);
-  if (payload?.type !== 'reporter_portal_login_challenge') return null;
+  const payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
+  if (payload?.type !== 'reporter_portal_login_challenge' || payload.purpose !== REPORTER_PORTAL_OTP_PURPOSE
+    || !Number.isSafeInteger(payload.exp)) return null;
   return {
     challengeId: String(payload.challengeId || '').trim() || null,
-    email: normalizeEmail(payload.email) || null,
+    reporterId: payload.reporterId,
     purpose: String(payload.purpose || REPORTER_PORTAL_OTP_PURPOSE).trim() || REPORTER_PORTAL_OTP_PURPOSE,
     expiresAt: payload.exp ? new Date(payload.exp * 1000) : null,
   };
@@ -371,6 +366,7 @@ function getReporterChallengeSessionId(challenge) {
 function buildReporterPendingChallenge(challenge, fallback = {}) {
   return {
     challengeId: getReporterChallengeSessionId(challenge) || String(fallback.challengeId || '').trim() || null,
+    reporterId: String(challenge?.reporterId || fallback.reporterId || ''),
     email: normalizeEmail(challenge?.email || fallback.email) || null,
     purpose: String(challenge?.purpose || fallback.purpose || REPORTER_PORTAL_OTP_PURPOSE).trim() || REPORTER_PORTAL_OTP_PURPOSE,
     expiresAt: challenge?.expiresAt || fallback.expiresAt || null,
@@ -426,6 +422,7 @@ async function restoreReporterPendingChallengePersistence(req, res, challenge, o
 async function saveReporterLoginChallengeSession(req, challenge) {
   if (!req || !req.session) return;
   req.session.reporterAuthChallenge = buildReporterPendingChallenge(challenge);
+  syncReporterSessionCookieForRequest(req);
   await new Promise((resolve, reject) => {
     req.session.save((error) => {
       if (error) return reject(error);
@@ -445,22 +442,14 @@ async function clearReporterLoginChallengeSession(req) {
   });
 }
 
-function buildReporterSessionState(reporter) {
-  return {
-    reporterId: reporter && reporter._id ? String(reporter._id) : null,
-    email: normalizeEmail(reporter && (reporter.email || reporter.emailLower)) || null,
-    fullName: reporter && reporter.fullName ? reporter.fullName : 'Reporter',
-    reporterType: reporter && reporter.reporterType ? reporter.reporterType : 'community',
-    verificationLevel: reporter && reporter.verificationLevel ? reporter.verificationLevel : 'community_default',
-    portalAuthVersion: typeof reporter?.portalAuthVersion === 'number' ? reporter.portalAuthVersion : 0,
-    status: reporter && reporter.status ? reporter.status : 'active',
-    verified: true,
-  };
-}
-
-async function saveReporterSession(req, reporter) {
+async function saveReporterSession(req, sessionRow) {
   if (!req || !req.session) return;
-  req.session.reporter = buildReporterSessionState(reporter);
+  await new Promise((resolve, reject) => req.session.regenerate(error => error ? reject(error) : resolve()));
+  req.session.reporter = {
+    sessionId: String(sessionRow._id), reporterId: String(sessionRow.reporterId), portalAuthVersion: sessionRow.portalAuthVersion,
+    expiresAt: sessionRow.expiresAt, verified: true,
+  };
+  syncReporterSessionCookieForRequest(req);
   await new Promise((resolve, reject) => {
     req.session.save((error) => {
       if (error) return reject(error);
@@ -469,20 +458,10 @@ async function saveReporterSession(req, reporter) {
   });
 }
 
-async function persistReporterLastPortalLogin(reporter, when = new Date()) {
-  if (!reporter?._id) return when;
-  await ReporterContact.findOneAndUpdate(
-    { _id: reporter._id },
-    { $set: { lastPortalLoginAt: when } }
-  );
-  reporter.lastPortalLoginAt = when;
-  return when;
-}
-
 async function destroyReporterSession(req) {
   if (!req || !req.session) return;
-  await new Promise((resolve) => {
-    req.session.destroy(() => resolve());
+  await new Promise((resolve, reject) => {
+    req.session.destroy(error => error ? reject(error) : resolve());
   });
 }
 
@@ -701,347 +680,28 @@ function buildReporterOtpFailure(reason) {
   };
 }
 
-function buildReporterOtpChallengeId() {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-  return crypto.randomBytes(16).toString('hex');
-}
-
-function resolveOtpChallengeStatus(challenge, now = new Date()) {
-  if (!challenge || typeof challenge !== 'object') return null;
-  const rawStatus = normalizeToken(challenge.status || '');
-  if (['active', 'expired', 'consumed', 'replaced'].includes(rawStatus)) return rawStatus;
-  if (challenge.consumedAt || challenge.used === true) return 'consumed';
-  if (challenge.expiresAt && new Date(challenge.expiresAt).getTime() <= now.getTime()) return 'expired';
-  return 'active';
-}
-
-async function saveOtpChallengeState(challenge, status, patch = {}) {
-  if (!challenge || typeof challenge !== 'object') return challenge;
-
-  const next = {
-    ...patch,
-    status,
-    used: status === 'consumed',
-  };
-
-  if (status !== 'consumed' && next.consumedAt === undefined) next.consumedAt = null;
-  if (status !== 'expired' && next.expiredAt === undefined) next.expiredAt = null;
-  if (status !== 'replaced' && next.replacedAt === undefined) next.replacedAt = null;
-  if (status !== 'replaced' && next.replacedByChallengeId === undefined) next.replacedByChallengeId = null;
-
-  Object.assign(challenge, next);
-
-  if (typeof challenge.save === 'function') {
-    await challenge.save();
-  }
-
-  return challenge;
-}
-
-async function loadRecentOtpChallenges(email, purpose, limit = OTP_CHALLENGE_LOOKBACK_LIMIT) {
-  const docs = await OtpToken.find({ email, purpose }).sort({ createdAt: -1 }).limit(limit);
-  return Array.isArray(docs) ? docs : [];
-}
-
-async function expireStaleOtpChallenges(challenges, now = new Date()) {
-  for (const challenge of Array.isArray(challenges) ? challenges : []) {
-    if (resolveOtpChallengeStatus(challenge, now) !== 'expired') continue;
-    const storedStatus = normalizeToken(challenge.status || '');
-    if (storedStatus === 'expired') continue;
-    await saveOtpChallengeState(challenge, 'expired', {
-      expiredAt: challenge.expiredAt || now,
-      consumedAt: null,
-    });
-  }
-}
-
-function getLatestActiveOtpChallenge(challenges, now = new Date()) {
-  return (Array.isArray(challenges) ? challenges : []).find((challenge) => resolveOtpChallengeStatus(challenge, now) === 'active') || null;
-}
-
-async function replaceActiveOtpChallenges(challenges, replacementChallengeId, now = new Date()) {
-  for (const challenge of Array.isArray(challenges) ? challenges : []) {
-    if (resolveOtpChallengeStatus(challenge, now) !== 'active') continue;
-    await saveOtpChallengeState(challenge, 'replaced', {
-      replacedAt: now,
-      replacedByChallengeId: replacementChallengeId || null,
-      consumedAt: null,
-      expiredAt: null,
-    });
-  }
-}
-
-async function createReporterOtpChallenge(email, purpose, code, now = new Date()) {
-  const challengeId = buildReporterOtpChallengeId();
-  const expiresAt = new Date(now.getTime() + OTP_EXPIRY_MS);
-  const codeHash = await bcrypt.hash(code, 10);
-  const challenge = await OtpToken.create({
-    email,
-    purpose,
-    challengeId,
-    codeHash,
-    createdAt: now,
-    expiresAt,
-    status: 'active',
-    used: false,
-    consumedAt: null,
-    expiredAt: null,
-    replacedAt: null,
-    replacedByChallengeId: null,
-  });
-
-  return challenge;
-}
-
-async function findMatchingOtpChallenge(challenges, otp) {
-  for (const challenge of Array.isArray(challenges) ? challenges : []) {
-    if (!challenge || !challenge.codeHash) continue;
-    const matches = await bcrypt.compare(otp, challenge.codeHash);
-    if (matches) return challenge;
-  }
-  return null;
-}
-
 async function resolveReporterPendingLoginChallenge(req, email, options = {}) {
-  const compatRequired = options.compatRequired === true;
-  const lookupSource = String(options.lookupSource || 'pending').trim() || 'pending';
-  const normalizedEmail = normalizeEmail(email);
-  let pending = null;
-  let source = null;
-
+  const missing = { ok: false, reason: options.compatRequired ? 'session_missing' : 'missing' };
+  if (!isDbReady()) return missing;
+  let pending;
   try {
-    pending = decodeReporterLoginChallengeToken(req);
-  } catch (_) {
-    pending = null;
-  }
-  if (pending?.challengeId && pending?.email) source = 'cookie';
-
-  if (!pending && req?.session?.reporterAuthChallenge) {
-    pending = buildReporterPendingChallenge(null, req.session.reporterAuthChallenge);
-    if (pending?.challengeId && pending?.email) source = 'session';
-  }
-
-  logReporterOtp({
-    email: normalizedEmail || email,
-    action: `${lookupSource}.session-lookup`,
-    challengeId: pending?.challengeId || null,
-    hasActiveChallenge: false,
-    reason: pending ? `${source || 'cookie_or_session'}_present` : 'missing',
-  });
-
-  if (!pending?.challengeId || !pending?.email) {
-    if (normalizedEmail) {
-      const recentChallenges = await loadRecentOtpChallenges(normalizedEmail, REPORTER_PORTAL_OTP_PURPOSE);
-      await expireStaleOtpChallenges(recentChallenges);
-      const latestActiveChallenge = getLatestActiveOtpChallenge(recentChallenges);
-      if (latestActiveChallenge) {
-        const resolvedPending = buildReporterPendingChallenge(latestActiveChallenge);
-        logReporterOtp({
-          email: normalizedEmail,
-          action: `${lookupSource}.db-lookup`,
-          challengeId: resolvedPending.challengeId,
-          hasActiveChallenge: true,
-          reason: 'db-active-found',
-        });
-        return {
-          ok: true,
-          pending: resolvedPending,
-          challenge: latestActiveChallenge,
-          source: 'db-email',
-          restoredFromDb: true,
-        };
-      }
-
-      const latestChallenge = recentChallenges[0] || null;
-      const latestReason = resolveOtpChallengeStatus(latestChallenge) || 'missing';
-      if (latestChallenge && latestReason && latestReason !== 'active') {
-        logReporterOtp({
-          email: normalizedEmail,
-          action: `${lookupSource}.db-inactive`,
-          challengeId: getReporterChallengeSessionId(latestChallenge),
-          hasActiveChallenge: false,
-          reason: latestReason,
-        });
-        return {
-          ok: false,
-          reason: latestReason,
-          pending: buildReporterPendingChallenge(latestChallenge),
-          challenge: latestChallenge,
-          source: 'db-email',
-        };
-      }
-    }
-
-    logReporterOtp({
-      email: normalizedEmail || email,
-      action: `${lookupSource}.session-missing`,
-      challengeId: null,
-      hasActiveChallenge: false,
-      reason: compatRequired ? 'session_missing' : 'missing',
-    });
-    return { ok: false, reason: compatRequired ? 'session_missing' : 'missing', pending: null, source: null };
-  }
-
-  if (normalizedEmail && pending.email !== normalizedEmail) {
-    logReporterOtp({
-      email: normalizedEmail,
-      action: `${lookupSource}.session-email-mismatch`,
-      challengeId: pending.challengeId,
-      hasActiveChallenge: false,
-      reason: 'session_missing',
-    });
-    return { ok: false, reason: 'session_missing', pending, source };
-  }
-
-  const challenge = await OtpToken.findOne({
-    email: pending.email,
-    purpose: pending.purpose || REPORTER_PORTAL_OTP_PURPOSE,
-    challengeId: pending.challengeId,
-  });
-  if (!challenge) {
-    logReporterOtp({
-      email: pending.email,
-      action: `${lookupSource}.challenge-missing`,
-      challengeId: pending.challengeId,
-      hasActiveChallenge: false,
-      reason: compatRequired ? 'session_missing' : 'missing',
-    });
-    return { ok: false, reason: compatRequired ? 'session_missing' : 'missing', pending, source };
-  }
-
+    pending = decodeReporterLoginChallengeToken(req) || req.session?.reporterAuthChallenge;
+  } catch (_) { return { ok: false, reason: 'expired' }; }
+  if (pending && (!isAccountId(pending.reporterId) || !pending.challengeId || pending.purpose !== REPORTER_PORTAL_OTP_PURPOSE
+    || !(new Date(pending.expiresAt).getTime() > Date.now()))) return { ok: false, reason: 'expired' };
+  const reporter = pending
+    ? await ReporterContact.findById(pending.reporterId, null, { lean: true })
+    : await resolveReporterFromEmail(email);
+  if (!isPortalAccountEnabled(reporter)) return missing;
+  const mailbox = canonicalMailbox(reporter);
+  if (!mailbox || (email && mailbox !== normalizeEmail(email))) return missing;
+  const challenge = await getReporterOtp(reporter, mailbox, REPORTER_PORTAL_OTP_PURPOSE);
+  if (!challenge) return missing;
+  if (pending && challenge.challengeId !== pending.challengeId) return { ok: false, reason: 'replaced' };
   const status = resolveOtpChallengeStatus(challenge);
-  if (status !== 'active') {
-    logReporterOtp({
-      email: pending.email,
-      action: `${lookupSource}.challenge-inactive`,
-      challengeId: getReporterChallengeSessionId(challenge),
-      hasActiveChallenge: false,
-      reason: status,
-    });
-    return { ok: false, reason: status, pending, challenge, source };
-  }
-
-  const recentChallenges = await loadRecentOtpChallenges(pending.email, pending.purpose || REPORTER_PORTAL_OTP_PURPOSE);
-  await expireStaleOtpChallenges(recentChallenges);
-  const latestActiveChallenge = getLatestActiveOtpChallenge(recentChallenges);
-  if (latestActiveChallenge && getReporterChallengeSessionId(latestActiveChallenge) !== String(pending.challengeId)) {
-    logReporterOtp({
-      email: pending.email,
-      action: `${lookupSource}.challenge-replaced`,
-      challengeId: pending.challengeId,
-      hasActiveChallenge: true,
-      reason: 'replaced',
-    });
-    return { ok: false, reason: 'replaced', pending, challenge, latestActiveChallenge, source };
-  }
-
-  const resolvedPending = buildReporterPendingChallenge(challenge, pending);
-  logReporterOtp({
-    email: resolvedPending.email,
-    action: `${lookupSource}.challenge-active`,
-    challengeId: resolvedPending.challengeId,
-    hasActiveChallenge: true,
-    reason: 'active',
-  });
-
-  return {
-    ok: true,
-    pending: resolvedPending,
-    challenge,
-    source,
-  };
-}
-
-async function verifyReporterOtpChallenge(email, purpose, otp, options = {}) {
-  const now = new Date();
-  const recentChallenges = await loadRecentOtpChallenges(email, purpose);
-  await expireStaleOtpChallenges(recentChallenges, now);
-
-  const latestChallenge = recentChallenges[0] || null;
-  const latestActiveChallenge = getLatestActiveOtpChallenge(recentChallenges, now);
-  const requiredChallengeId = String(options?.requiredChallengeId || '').trim() || null;
-  const requiredChallenge = requiredChallengeId
-    ? recentChallenges.find((challenge) => String(challenge?.challengeId || challenge?._id || '') === requiredChallengeId) || null
-    : null;
-  logReporterOtp({
-    email,
-    action: 'verify.lookup',
-    challengeId: requiredChallengeId || latestActiveChallenge?.challengeId || latestChallenge?.challengeId || null,
-    hasActiveChallenge: !!latestActiveChallenge,
-    reason: latestActiveChallenge ? 'latest_active_loaded' : (resolveOtpChallengeStatus(latestChallenge, now) || 'missing'),
-  });
-
-  if (requiredChallengeId && !requiredChallenge) {
-    return {
-      ok: false,
-      reason: 'session_missing',
-      challenge: null,
-      hasActiveChallenge: !!latestActiveChallenge,
-    };
-  }
-
-  if (requiredChallenge && resolveOtpChallengeStatus(requiredChallenge, now) !== 'active') {
-    return {
-      ok: false,
-      reason: resolveOtpChallengeStatus(requiredChallenge, now) || 'invalid',
-      challenge: requiredChallenge,
-      hasActiveChallenge: !!latestActiveChallenge,
-    };
-  }
-
-  if (requiredChallenge && latestActiveChallenge && String(latestActiveChallenge?.challengeId || latestActiveChallenge?._id || '') !== requiredChallengeId) {
-    return {
-      ok: false,
-      reason: 'replaced',
-      challenge: requiredChallenge,
-      hasActiveChallenge: true,
-    };
-  }
-
-  if (!latestActiveChallenge) {
-    const matchedHistorical = await findMatchingOtpChallenge(recentChallenges, otp);
-    const failureReason = matchedHistorical
-      ? resolveOtpChallengeStatus(matchedHistorical, now)
-      : resolveOtpChallengeStatus(latestChallenge, now) || 'invalid';
-    return {
-      ok: false,
-      reason: failureReason === 'active' ? 'invalid' : failureReason,
-      challenge: matchedHistorical || latestChallenge || null,
-      hasActiveChallenge: false,
-    };
-  }
-
-  const challengeToVerify = requiredChallenge || latestActiveChallenge;
-  const latestMatches = await bcrypt.compare(otp, challengeToVerify.codeHash);
-  if (latestMatches) {
-    return {
-      ok: true,
-      challenge: challengeToVerify,
-      reason: 'verified',
-      hasActiveChallenge: true,
-    };
-  }
-
-  const matchedHistorical = await findMatchingOtpChallenge(
-    recentChallenges.filter((challenge) => String(challenge?._id || '') !== String(latestActiveChallenge?._id || '')),
-    otp
-  );
-
-  if (matchedHistorical) {
-    return {
-      ok: false,
-      reason: resolveOtpChallengeStatus(matchedHistorical, now) || 'invalid',
-      challenge: matchedHistorical,
-      hasActiveChallenge: true,
-    };
-  }
-
-  return {
-    ok: false,
-    reason: 'invalid',
-    challenge: latestActiveChallenge,
-    hasActiveChallenge: true,
-  };
+  if (status !== 'active') return { ok: false, reason: status };
+  return { ok: true, pending: buildReporterPendingChallenge(challenge), challenge, restoredFromDb: !pending,
+    source: !pending ? 'db-email' : 'session-or-cookie' };
 }
 
 function serializeError(error) {
@@ -1139,30 +799,12 @@ function hasAnyReporterSession(req) {
 }
 
 function buildOtpLogContext(req, email, extra = {}) {
-  const host = String(req?.get('Host') || '').trim();
-  const forwardedHost = String(req?.get('x-forwarded-host') || '').trim();
-  const forwardedProto = String(req?.get('x-forwarded-proto') || '').trim();
-  const forwardedFor = String(req?.get('x-forwarded-for') || '').trim();
-  const vercelId = String(req?.get('x-vercel-id') || '').trim();
   const requestBurstDiagnostics = req?.reporterAuthRequestBurstDiagnostics || null;
   return safeSecurityLog({
-    path: req.originalUrl || req.url,
     method: req.method,
-    ip: getClientIp(req),
     traceId: req?.reporterAuthTraceId || null,
-    requestHost: host || null,
-    forwardedHost: forwardedHost || null,
-    forwardedProto: forwardedProto || null,
-    forwardedFor: forwardedFor || null,
-    requestHostname: getRequestHostname(req) || null,
-    requestProtocol: req?.protocol || null,
     secureRequest: !!req?.secure,
     compatRequest: isReporterAuthCompatRequest(req),
-    vercelId: vercelId || null,
-    ...(email ? { emailMasked: maskEmail(email) } : {}),
-    ...(email ? { normalizedEmail: email } : {}),
-    ...(req.get('Origin') ? { origin: req.get('Origin') } : {}),
-    ...(req.get('Referer') ? { referer: req.get('Referer') } : {}),
     productionLike: isProductionLike(),
     renderLike: isRenderLike(),
     baseUrlConfigured: !!getReporterPortalBaseUrl(),
@@ -1171,9 +813,15 @@ function buildOtpLogContext(req, email, extra = {}) {
     challengeSessionPresent: extra.challengeSessionPresent !== undefined ? extra.challengeSessionPresent : hasReporterChallengeSession(req),
     verified: extra.verified !== undefined ? extra.verified : false,
     hasJwtSecret: !!String(process.env.JWT_SECRET || '').trim(),
-    jwtExpiresIn: getReporterJwtExpiresIn(),
-    ...(requestBurstDiagnostics || {}),
+    requestBurstDuplicate: requestBurstDiagnostics?.requestBurstDuplicate,
+    requestBurstCount: requestBurstDiagnostics?.requestBurstCount,
     ...extra,
+    // Provider metadata is external; a permitted field name does not make its value safe.
+    provider: ['development', 'stub', 'smtp', 'resend'].includes(extra.provider) ? extra.provider : null,
+    sendMethod: ['development-response', 'stub', 'smtp', 'resend', 'email'].includes(extra.sendMethod) ? extra.sendMethod : null,
+    backendCode: ['COOLDOWN_ACTIVE', 'EMAIL_REQUIRED', 'EMAIL_RECIPIENT_REJECTED', 'MAILER_NOT_CONFIGURED',
+      'OTP_CLEANUP_FAILED', 'OTP_REQUEST_FAILED', 'PROVIDER_TIMEOUT', 'PROVIDER_UNAVAILABLE', 'REPORTER_RESOLUTION_FAILED',
+      'RESEND_AUTH_FAILED', 'SMTP_AUTH_FAILED', 'SMTP_CONNECT_FAILED'].includes(extra.backendCode) ? extra.backendCode : null,
   });
 }
 
@@ -1343,43 +991,15 @@ function clearRateLimit(store, key) {
   store.delete(key);
 }
 
-async function logReporterActivity(type, email, meta = {}) {
+async function logReporterActivity(type, _email, meta = {}) {
   try {
     if (String(process.env.NODE_ENV || '').toLowerCase() === 'test') return;
     if (!mongoose.connection || mongoose.connection.readyState !== 1) return;
-    await ActivityLog.create({ type, email: normalizeEmail(email), meta });
+    // Store only the event and its durable account reference, not user-provided
+    // mailboxes, forwarded headers, pending addresses or credential material.
+    const reporterId = mongoose.isObjectIdOrHexString(meta.reporterId) ? String(meta.reporterId) : undefined;
+    await ActivityLog.create({ type, meta: { reporterId, ...safeSecurityLog({ reason: meta.reason }) } });
   } catch (_) {}
-}
-
-function getReporterJwtExpiresIn() {
-  return getReporterSessionExpiresIn();
-}
-
-function escapeRegex(value) {
-  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function buildReporterEmailLookupClauses(email) {
-  const normalizedEmail = normalizeEmail(email);
-  if (!normalizedEmail) return [];
-
-  const caseInsensitive = new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i');
-  const clauses = [];
-  for (const field of REPORTER_EMAIL_LOOKUP_FIELDS) {
-    clauses.push({ [field]: normalizedEmail });
-    if (field !== 'reporterEmailNorm') {
-      clauses.push({ [field]: caseInsensitive });
-    }
-  }
-  return clauses;
-}
-
-function getTokenExpiresAt(token) {
-  try {
-    const payload = jwt.decode(token);
-    if (payload && payload.exp) return new Date(payload.exp * 1000);
-  } catch (_) {}
-  return null;
 }
 
 function mapReporterProfile(reporter) {
@@ -1408,28 +1028,6 @@ function mapVerificationLevelForSubmission(contact) {
   return 'unverified';
 }
 
-function toPortalStatus(rawStatus) {
-  const value = normalizeToken(rawStatus);
-  if (value === 'draft') return 'DRAFT';
-  if (value === 'submitted') return 'SUBMITTED';
-  if (value === 'needs-revision' || value === 'revision-requested') return 'NEEDS_REVISION';
-  if (value === 'approved') return 'APPROVED';
-  if (value === 'published' || value === 'publish') return 'PUBLISHED';
-  if (['rejected', 'trash', 'discarded', 'deleted', 'withdrawn', 'archived'].includes(value)) return 'REJECTED';
-  return 'UNDER_REVIEW';
-}
-
-function isPublishedSubmission(doc) {
-  if (!doc || typeof doc !== 'object') return false;
-  if (toPortalStatus(doc.status) === 'PUBLISHED') return true;
-  return !!(doc.linkedArticleId || doc.articleId || doc.publishedAt);
-}
-
-function getSubmissionPortalStatus(doc) {
-  if (isPublishedSubmission(doc)) return 'PUBLISHED';
-  return toPortalStatus(doc && doc.status);
-}
-
 function toStoredStatusForCreate(action) {
   return normalizeToken(action) === 'draft' ? 'DRAFT' : 'SUBMITTED';
 }
@@ -1445,33 +1043,10 @@ function toStoredStatusForUpdate(currentPortalStatus, action) {
   return null;
 }
 
-function canEditSubmission(doc) {
-  const portalStatus = getSubmissionPortalStatus(doc);
-  return portalStatus === 'DRAFT' || portalStatus === 'NEEDS_REVISION';
-}
-
-function matchesPortalStatus(doc, requestedStatus) {
-  const requested = normalizeToken(requestedStatus);
-  if (!requested || requested === 'all') return true;
-  const portalStatus = getSubmissionPortalStatus(doc);
-  if (requested === 'pending') {
-    return ['DRAFT', 'SUBMITTED', 'UNDER_REVIEW', 'NEEDS_REVISION'].includes(portalStatus);
-  }
-  return portalStatus === requested.toUpperCase().replace(/-/g, '_');
-}
-
-function buildReporterOwnershipFilter(reporter) {
-  const clauses = [];
-  if (reporter && reporter.reporterId && mongoose.isValidObjectId(String(reporter.reporterId))) {
-    const reporterAccountId = String(reporter.reporterId);
-    clauses.push({ reporterAccountId });
-    clauses.push({ reporterId: reporterAccountId });
-  }
-
-  return {
-    isDeleted: { $ne: true },
-    ...(clauses.length ? { $or: clauses } : { _id: null }),
-  };
+function canEditSubmission(doc, evidence) {
+  // Correcting a false positive publication must not reopen an editorially handed-off story.
+  return ['draft', 'needs-revision', 'revision-requested'].includes(normalizeToken(doc.status))
+    && evidence.publicationStatus === 'not_published';
 }
 
 function applySubmissionPatch(doc, payload = {}, reporter) {
@@ -1530,7 +1105,7 @@ function applySubmissionPatch(doc, payload = {}, reporter) {
     : undefined;
 
   if (headline !== undefined) doc.headline = headline;
-  if (story !== undefined) doc.body = story;
+  if (story !== undefined) { doc.body = story; doc.storyBody = story; }
   if (category !== undefined) doc.category = category || null;
   if (locationText || locationObj || city || district || state || country || area) {
     doc.location = {
@@ -1594,35 +1169,23 @@ function applySubmissionPatch(doc, payload = {}, reporter) {
   }
 }
 
-function mapSubmission(doc) {
-  const location = doc && (doc.location || doc.locationDetail) ? (doc.location || doc.locationDetail) : null;
+async function publicationFor(doc) {
+  return (await resolveCommunityStoryPublications([doc])).get(String(doc._id));
+}
+
+function mapSubmission(doc, evidence) {
   return {
-    id: doc && doc._id ? String(doc._id) : null,
-    headline: doc && doc.headline ? doc.headline : '',
-    story: doc && doc.body ? doc.body : '',
-    category: doc && doc.category ? doc.category : null,
-    desk: doc && doc.desk ? doc.desk : null,
-    track: doc && doc.track ? doc.track : null,
-    portalStatus: getSubmissionPortalStatus(doc),
-    rawStatus: doc && doc.status ? doc.status : null,
-    canEdit: canEditSubmission(doc),
-    createdAt: doc && doc.createdAt ? doc.createdAt : null,
-    updatedAt: doc && doc.updatedAt ? doc.updatedAt : null,
-    attachments: Array.isArray(doc && doc.attachments) ? doc.attachments : [],
-    location,
-    contact: doc && doc.contact ? {
-      name: doc.contact.name || null,
-      email: doc.contact.email || null,
-      phone: doc.contact.phone || null,
-    } : null,
-    linkedArticleId: doc && doc.linkedArticleId ? String(doc.linkedArticleId) : null,
-    articleId: doc && doc.articleId ? String(doc.articleId) : null,
+    ...reporterStoryFields(doc),
+    ...reporterStoryState(doc, evidence),
+    canEdit: canEditSubmission(doc, evidence),
   };
 }
 
-function buildSummary(submissions) {
+async function buildSummary(submissions) {
+  const publications = await resolveCommunityStoryPublications(submissions);
   const summary = {
     totalSubmissions: submissions.length,
+    received: 0,
     pending: 0,
     approved: 0,
     rejected: 0,
@@ -1635,19 +1198,29 @@ function buildSummary(submissions) {
     NEEDS_REVISION: 0,
     APPROVED: 0,
     REJECTED: 0,
+    WITHDRAWN: 0,
+    ARCHIVED: 0,
+    DELETED: 0,
+    UNKNOWN: 0,
     PUBLISHED: 0,
   };
+  const publicationBreakdown = Object.fromEntries(PUBLICATION_STATUSES.map(status => [status, 0]));
 
   submissions.forEach((submission) => {
-    const portalStatus = getSubmissionPortalStatus(submission);
-    breakdown[portalStatus] = (breakdown[portalStatus] || 0) + 1;
-    if (['DRAFT', 'SUBMITTED', 'UNDER_REVIEW', 'NEEDS_REVISION'].includes(portalStatus)) summary.pending += 1;
-    if (portalStatus === 'APPROVED') summary.approved += 1;
-    if (portalStatus === 'REJECTED') summary.rejected += 1;
-    if (portalStatus === 'PUBLISHED') summary.published += 1;
+    const review = getCommunityReviewStatus(submission);
+    const evidence = publications.get(String(submission._id));
+    breakdown[review] += 1;
+    publicationBreakdown[evidence.publicationStatus] += 1;
+    if (review !== 'DRAFT') summary.received += 1;
+    if (isPendingReview(review)) summary.pending += 1;
+    if (review === 'APPROVED') summary.approved += 1;
+    if (review === 'REJECTED') summary.rejected += 1;
+    if (evidence.isPublished) summary.published += 1;
   });
+  // Compatibility alias for the independent, verified publication count (not a review bucket).
+  breakdown.PUBLISHED = summary.published;
 
-  return { summary, breakdown };
+  return { summary, breakdown, publicationBreakdown };
 }
 
 async function sendReporterOtpEmail(email, code, req) {
@@ -1786,61 +1359,13 @@ async function sendReporterOtpEmail(email, code, req) {
   return { method: info?.provider || mailerStatus.provider || 'email', delivery: 'email' };
 }
 
-async function resolveReporterFromEmail(email) {
-  const normalizedEmail = normalizeEmail(email);
-  if (!normalizedEmail) return null;
-
-  let reporter = await ReporterContact.findOne({ $or: [{ email: normalizedEmail }, { emailLower: normalizedEmail }] });
-  if (reporter) return reporter;
-
-  const latestSubmission = await CommunitySubmission.findOne({
-    isDeleted: { $ne: true },
-    $or: buildReporterEmailLookupClauses(normalizedEmail),
-  }).sort({ createdAt: -1 });
-
-  if (latestSubmission) {
-    const { upsertReporterContactFromSubmission } = require('../services/reporterContactService');
-    const result = await upsertReporterContactFromSubmission(latestSubmission.toObject ? latestSubmission.toObject() : latestSubmission);
-    reporter = result && result.contact ? result.contact : null;
-    if (!reporter && result && result.contactId) {
-      reporter = await ReporterContact.findById(result.contactId);
-    }
-  }
-
-  if (reporter) return reporter;
-
-  try {
-    const { upsertReporterContact } = require('../services/reporterContactService');
-    const result = await upsertReporterContact({
-      email: normalizedEmail,
-      name: 'Reporter',
-      reporterType: 'community',
-    });
-    reporter = result && result.contact ? result.contact : null;
-    if (!reporter && result && result.contactId) {
-      reporter = await ReporterContact.findById(result.contactId);
-    }
-  } catch (error) {
-    logReporterAuthError('request-code', {
-      route: '/api/reporter-auth/request-code',
-      normalizedEmail,
-      transporterReady: false,
-      errorMessage: error?.message || String(error),
-    });
-  }
-  return reporter;
-}
-
 async function updateReporterSubmissionIdentity(reporter, nextEmail, nextName) {
   if (!reporter || !reporter._id) return;
   const email = normalizeEmail(nextEmail || reporter.email || reporter.emailLower);
   const name = String(nextName || reporter.fullName || 'Reporter').trim() || 'Reporter';
 
-  await CommunitySubmission.updateMany(
-    {
-      isDeleted: { $ne: true },
-      reporterId: reporter._id,
-    },
+  await allowOwnerDrafts(CommunitySubmission.updateMany(
+    buildReporterOwnershipFilter({ reporterId: reporter._id }),
     {
       $set: {
         reporterEmail: email,
@@ -1854,35 +1379,12 @@ async function updateReporterSubmissionIdentity(reporter, nextEmail, nextName) {
         'contact.name': name,
       },
     }
-  ).catch(() => {});
-}
-
-function buildReporterToken(reporter) {
-  const secret = String(process.env.JWT_SECRET || '').trim();
-  if (!secret) throw new Error('JWT_SECRET missing');
-
-  return jwt.sign(
-    {
-      sub: String(reporter._id),
-      reporterId: String(reporter._id),
-      email: normalizeEmail(reporter.email || reporter.emailLower),
-      fullName: reporter.fullName || 'Reporter',
-      reporterType: reporter.reporterType || 'community',
-      verificationLevel: reporter.verificationLevel || 'community_default',
-      portalAccessEnabled: reporter.portalAccessEnabled !== false,
-      portalAuthVersion: typeof reporter.portalAuthVersion === 'number' ? reporter.portalAuthVersion : 0,
-      status: reporter.status || 'active',
-      type: 'reporter_portal',
-    },
-    secret,
-    { expiresIn: getReporterJwtExpiresIn() }
-  );
+  ), { reporterId: reporter._id }).catch(() => { console.warn('[reporter-portal] owner contact snapshot sync deferred'); });
 }
 
 async function loadOwnedSubmissions(reporter) {
   const filter = buildReporterOwnershipFilter(reporter);
-  const docs = await CommunitySubmission.find(filter).sort({ createdAt: -1 });
-  return Array.isArray(docs) ? docs : [];
+  return allowOwnerDrafts(CommunitySubmission.find(filter), reporter).sort({ createdAt: -1 }).lean();
 }
 
 router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, res) => {
@@ -1987,38 +1489,30 @@ router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, re
       return res.status(429).json({ ok: false, code: 'OTP_REQUEST_RATE_LIMITED', backendCode: 'COOLDOWN_ACTIVE', traceId, message: 'Too many OTP requests. Please try again later.' });
     }
 
-    const reporter = await resolveReporterFromEmail(email);
+    if (!isDbReady()) return res.status(503).json({ ok: false, code: 'REPORTER_AUTH_UNAVAILABLE' });
+    const reporter = await resolveReporterFromEmail(email, { create: true });
     if (!reporter) {
       logReporterAuthError('request-code', buildOtpLogContext(req, email, {
         route: '/api/reporter-auth/request-code',
         action: 'reporter-resolution-failed',
         traceId,
-        returnedStatusCode: 500,
+        returnedStatusCode: 200,
         backendCode: 'REPORTER_RESOLUTION_FAILED',
         transporterReady: mailerStatus.transporterReady,
         errorMessage: 'Reporter identity could not be created or resolved',
       }));
-      logReporterRequestCodeFinal(req, email, 500, 'OTP_REQUEST_FAILED', 'resolve-reporter', mailerStatus.provider, {
-        backendCode: 'REPORTER_RESOLUTION_FAILED',
-      });
-      return res.status(500).json({ ok: false, code: 'OTP_REQUEST_FAILED', backendCode: 'REPORTER_RESOLUTION_FAILED', traceId, message: 'Failed to request login OTP.' });
+      return res.status(200).json(buildOtpAcceptedResponse(undefined, { traceId }));
     }
 
     const status = String(reporter.status || 'active').toLowerCase();
-    if (status === 'suspended' || status === 'banned' || reporter.portalAccessEnabled === false) {
+    if (!isPortalAccountEnabled(reporter)) {
       await logReporterActivity('reporter_portal_otp_request_blocked', email, { ip: getClientIp(req), status, portalAccessEnabled: reporter.portalAccessEnabled !== false });
       logReporterRequestCodeFinal(req, email, 200, 'OTP_REQUEST_ACCEPTED', 'access-blocked', mailerStatus.provider);
       return res.status(200).json(buildOtpAcceptedResponse(undefined, { traceId }));
     }
 
-    const otpChallenges = await loadRecentOtpChallenges(email, REPORTER_PORTAL_OTP_PURPOSE);
-    await expireStaleOtpChallenges(otpChallenges);
-    const existingOtp = getLatestActiveOtpChallenge(otpChallenges);
-
     const code = generateOtp();
-    const challengeIssuedAt = new Date();
-    createdOtpRecord = await createReporterOtpChallenge(email, REPORTER_PORTAL_OTP_PURPOSE, code, challengeIssuedAt);
-    await replaceActiveOtpChallenges(otpChallenges, createdOtpRecord.challengeId, challengeIssuedAt);
+    createdOtpRecord = await issueReporterOtp(reporter, email, REPORTER_PORTAL_OTP_PURPOSE, code);
     const persistence = await restoreReporterPendingChallengePersistence(req, res, createdOtpRecord, {
       route: '/api/reporter-auth/request-code',
       source: 'request-code',
@@ -2037,7 +1531,7 @@ router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, re
       action: 'request.challenge-created',
       challengeId: getReporterChallengeSessionId(createdOtpRecord),
       hasActiveChallenge: true,
-      reason: existingOtp ? 'created_and_replaced_previous' : 'created',
+      reason: 'created',
     });
     logReporterOtp({
       email,
@@ -2045,7 +1539,7 @@ router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, re
       challengeId: getReporterChallengeSessionId(createdOtpRecord),
       hasActiveChallenge: true,
       reason: 'cookie_set',
-      cookie: describeReporterCookieOptions(pendingChallengeCookie.options),
+      cookie: describeReporterCookieOptions(pendingChallengeCookie?.options),
       sessionCookie: describeReporterCookieOptions(req?.session?.cookie),
     });
     const mailResult = await sendReporterOtpEmail(email, code, req);
@@ -2069,12 +1563,9 @@ router.post('/auth/request-login-otp', requireReporterPortalOpen, async (req, re
       ...buildOtpRequestSuccessResponse(email, traceId, code, mailResult),
     });
   } catch (error) {
-    if (createdOtpRecord && resolveOtpChallengeStatus(createdOtpRecord) === 'active') {
+    if (createdOtpRecord) {
       try {
-        await saveOtpChallengeState(createdOtpRecord, 'expired', {
-          expiredAt: new Date(),
-          consumedAt: null,
-        });
+        await cancelReporterOtp(createdOtpRecord);
       } catch (cleanupError) {
         logReporterAuthError('request-code', buildOtpLogContext(req, email, {
           route: '/api/reporter-auth/request-code',
@@ -2157,7 +1648,7 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
     }
 
     let pendingChallenge = null;
-    if (compatPendingRequired) {
+    if (compatPendingRequired || getReporterLoginChallengeToken(req) || req.session?.reporterAuthChallenge) {
       const pendingResult = await resolveReporterPendingLoginChallenge(req, email, {
         compatRequired: true,
         lookupSource: 'verify',
@@ -2178,9 +1669,10 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
       pendingChallenge = pendingResult.pending;
     }
 
-    const verification = await verifyReporterOtpChallenge(email, REPORTER_PORTAL_OTP_PURPOSE, otp, {
-      requiredChallengeId: pendingChallenge?.challengeId || null,
-    });
+    const account = await resolveReporterFromEmail(email);
+    const verification = isPortalAccountEnabled(account)
+      ? await verifyReporterOtpChallenge(account, email, REPORTER_PORTAL_OTP_PURPOSE, otp, pendingChallenge?.challengeId)
+      : { ok: false, reason: 'invalid' };
     if (!verification.ok) {
       await logReporterActivity('reporter_portal_otp_verify_failed', email, { ip: getClientIp(req), reason: verification.reason || 'invalid' });
       logReporterOtp({
@@ -2198,9 +1690,6 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
 
     clearRateLimit(otpVerifyAttempts, rateLimitKey);
 
-    await saveOtpChallengeState(otpRecord, 'consumed', {
-      consumedAt: new Date(),
-    });
     clearReporterPortalLoginChallengeCookie(res, req);
     await clearReporterLoginChallengeSession(req).catch(() => null);
     logReporterOtp({
@@ -2211,8 +1700,11 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
       reason: 'consumed',
     });
 
-    const reporter = await resolveReporterFromEmail(email);
-    if (!reporter) {
+    // Look up the canonical mailbox again after verification; never create or
+    // transfer an identity if the account/mailbox changed during bcrypt.
+    const resolved = await resolveReporterFromEmail(email);
+    if (!resolved || String(resolved._id) !== String(otpRecord.reporterId)
+      || resolved.portalAuthVersion !== otpRecord.portalAuthVersion || !isPortalAccountEnabled(resolved)) {
       await logReporterActivity('reporter_portal_login_failed', email, { ip: getClientIp(req), reason: 'reporter_not_found' });
       logReporterAuthError('verify-code', {
         route: '/api/reporter-auth/verify-code',
@@ -2228,22 +1720,17 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
       return res.status(403).json({ ok: false, code: 'REPORTER_NOT_FOUND', message: 'Reporter account not found.' });
     }
 
-    const status = String(reporter.status || 'active').toLowerCase();
-    if (status === 'suspended' || status === 'banned' || reporter.portalAccessEnabled === false) {
-      await logReporterActivity('reporter_portal_login_blocked', email, { ip: getClientIp(req), status, portalAccessEnabled: reporter.portalAccessEnabled !== false });
-      return res.status(403).json({ ok: false, code: 'REPORTER_PORTAL_FORBIDDEN', message: 'Reporter portal access is disabled for this account.' });
-    }
-
     const loginAt = new Date();
-    await persistReporterLastPortalLogin(reporter, loginAt);
-
-    const reporterSession = await createReporterSession(reporter, { req, now: loginAt });
+    const current = await ReporterContact.findOneAndUpdate(currentAccountFilter(resolved), { $set: { lastPortalLoginAt: loginAt } }, { new: true });
+    if (!current) return res.status(401).json({ ok: false, code: 'REPORTER_SESSION_MISSING' });
+    const reporterSession = await createReporterSession(current, { req, now: loginAt });
+    const reporter = reporterSession.reporter;
     const token = reporterSession.token;
     const expiresAt = reporterSession.expiresAt;
     const submissions = await loadOwnedSubmissions({ reporterId: reporter._id, email });
-    const { summary } = buildSummary(submissions);
+    const { summary } = await buildSummary(submissions);
     await logReporterActivity('reporter_portal_login', email, { ip: getClientIp(req), reporterId: String(reporter._id), expiresAt, loginAt });
-    await saveReporterSession(req, reporter).catch((error) => {
+    await saveReporterSession(req, reporterSession.session).catch((error) => {
       logReporterAuthError('verify', {
         route: '/api/reporter-auth/verify-code',
         normalizedEmail: email,
@@ -2303,26 +1790,16 @@ router.post('/auth/verify-login-otp', requireReporterPortalOpen, async (req, res
   }
 });
 
-router.post('/auth/logout', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+// Logout only removes authority. A closed portal or stale first credential
+// must not keep a different presented credential signed in.
+router.post('/auth/logout', async (req, res) => {
   try {
-    const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
-    if (!reporterDoc) {
-      return res.status(404).json({ ok: false, code: 'REPORTER_NOT_FOUND', message: 'Reporter account not found.' });
-    }
-
-    const { token } = getReporterPortalTokenDetails(req);
-    if (isReporterSessionToken(token)) {
-      await revokeReporterSessionToken(token, 'logout');
-    } else {
-      const currentVersion = typeof reporterDoc.portalAuthVersion === 'number' ? reporterDoc.portalAuthVersion : 0;
-      reporterDoc.portalAuthVersion = currentVersion + 1;
-      await reporterDoc.save();
-    }
+    const revoked = await logoutReporterCredentials([getReporterBearerToken(req), getReporterPortalCookieToken(req)], req.session?.reporter);
     await destroyReporterSession(req);
-    await clearReporterLoginChallengeSession(req).catch(() => null);
+    res.clearCookie('reporter_portal.sid', getReporterPortalCookieOptions(req));
     clearReporterPortalSessionCookie(res, req);
     clearReporterPortalLoginChallengeCookie(res, req);
-    await logReporterActivity('reporter_portal_logout', req.reporterPortal.email, { ip: getClientIp(req), reporterId: String(reporterDoc._id) });
+    if (revoked) await logReporterActivity('reporter_portal_logout');
     return res.status(200).json({ ok: true, message: 'Logged out successfully.' });
   } catch (error) {
     console.error('[reporter-portal][logout] failed');
@@ -2362,18 +1839,21 @@ router.patch('/profile', requireReporterPortalOpen, requireReporterPortalAuth, a
     const districtName = typeof req.body?.districtName === 'string' ? req.body.districtName.trim() : undefined;
     const cityTownVillage = typeof req.body?.cityTownVillage === 'string' ? req.body.cityTownVillage.trim() : undefined;
 
-    if (fullName !== undefined) reporterDoc.fullName = fullName || reporterDoc.fullName;
-    if (phone !== undefined) reporterDoc.phoneFull = phone || undefined;
-    if (country !== undefined) reporterDoc.country = country || reporterDoc.country;
-    if (stateName !== undefined) reporterDoc.stateName = stateName || undefined;
-    if (districtName !== undefined) reporterDoc.districtName = districtName || undefined;
-    if (cityTownVillage !== undefined) reporterDoc.cityTownVillage = cityTownVillage || undefined;
-
-    await reporterDoc.save();
-    await updateReporterSubmissionIdentity(reporterDoc, reporterDoc.email || reporterDoc.emailLower, reporterDoc.fullName);
+    const $set = {};
+    const $unset = {};
+    if (fullName) $set.fullName = fullName;
+    if (country) $set.country = country;
+    for (const [key, value] of Object.entries({ phoneFull: phone, stateName, districtName, cityTownVillage })) {
+      if (value) $set[key] = value;
+      else if (value === '') $unset[key] = 1;
+    }
+    const current = await ReporterContact.findOneAndUpdate(currentAccountFilter(reporterDoc),
+      { $set, $unset }, { new: true, runValidators: true });
+    if (!current) return res.status(401).json({ ok: false, code: 'REPORTER_SESSION_MISSING' });
+    await updateReporterSubmissionIdentity(current, current.email, current.fullName);
     await logReporterActivity('reporter_portal_profile_updated', req.reporterPortal.email, { ip: getClientIp(req), reporterId: String(reporterDoc._id) });
 
-    return res.status(200).json({ ok: true, profile: mapReporterProfile(reporterDoc) });
+    return res.status(200).json({ ok: true, profile: mapReporterProfile(current) });
   } catch (error) {
     console.error('[reporter-portal][profile-update] failed');
     return res.status(500).json({ ok: false, code: 'PROFILE_UPDATE_FAILED', message: 'Failed to update profile.' });
@@ -2381,6 +1861,7 @@ router.patch('/profile', requireReporterPortalOpen, requireReporterPortalAuth, a
 });
 
 router.post('/profile/email/request-change', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+  let createdChallenge;
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
@@ -2388,7 +1869,7 @@ router.post('/profile/email/request-change', requireReporterPortalOpen, requireR
     }
 
     const nextEmail = normalizeEmail(req.body && req.body.email);
-    if (!nextEmail) {
+    if (!canonicalMailbox({ email: nextEmail })) {
       return res.status(400).json({ ok: false, code: 'EMAIL_REQUIRED', message: 'Email is required.' });
     }
 
@@ -2404,16 +1885,12 @@ router.post('/profile/email/request-change', requireReporterPortalOpen, requireR
       return res.status(429).json({ ok: false, code: 'OTP_REQUEST_RATE_LIMITED', message: 'Too many OTP requests. Please try again later.' });
     }
 
-    const existing = await ReporterContact.findOne({ $or: [{ email: nextEmail }, { emailLower: nextEmail }] });
-    if (existing && String(existing._id) !== String(reporterDoc._id)) {
+    if ((await findMailboxCandidates(nextEmail)).length) {
       return res.status(409).json({ ok: false, code: 'EMAIL_ALREADY_IN_USE', message: 'That email is already linked to another reporter account.' });
     }
 
-    const existingEmailChangeChallenges = await loadRecentOtpChallenges(nextEmail, REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE);
-    await expireStaleOtpChallenges(existingEmailChangeChallenges);
     const code = generateOtp();
-    const createdChallenge = await createReporterOtpChallenge(nextEmail, REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE, code);
-    await replaceActiveOtpChallenges(existingEmailChangeChallenges, createdChallenge.challengeId, new Date(createdChallenge.createdAt || Date.now()));
+    createdChallenge = await issueReporterOtp(reporterDoc, nextEmail, REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE, code);
     logReporterOtp({
       email: nextEmail,
       action: 'email-change.challenge-created',
@@ -2422,9 +1899,13 @@ router.post('/profile/email/request-change', requireReporterPortalOpen, requireR
       reason: 'created',
     });
 
-    reporterDoc.pendingPortalEmail = nextEmail;
-    reporterDoc.pendingPortalEmailRequestedAt = new Date();
-    await reporterDoc.save();
+    const current = await ReporterContact.findOneAndUpdate(currentAccountFilter(reporterDoc),
+      { $set: { pendingPortalEmail: nextEmail, pendingPortalEmailRequestedAt: createdChallenge.createdAt,
+        pendingPortalEmailChallengeId: createdChallenge.challengeId } }, { new: true });
+    if (!current) {
+      await cancelReporterOtp(createdChallenge);
+      return res.status(401).json({ ok: false, code: 'REPORTER_SESSION_MISSING' });
+    }
     await sendReporterOtpEmail(nextEmail, code);
     await logReporterActivity('reporter_portal_email_change_requested', currentEmail, { ip: getClientIp(req), nextEmail, reporterId: String(reporterDoc._id) });
 
@@ -2435,6 +1916,7 @@ router.post('/profile/email/request-change', requireReporterPortalOpen, requireR
       ...(shouldExposeDevOtp() ? { devCode: code } : {}),
     });
   } catch (error) {
+    await cancelReporterOtp(createdChallenge).catch(() => {});
     console.error('[reporter-portal][profile-email-request] failed');
     return res.status(500).json({ ok: false, code: 'EMAIL_CHANGE_REQUEST_FAILED', message: 'Failed to start email change verification.' });
   }
@@ -2464,7 +1946,7 @@ router.post('/profile/email/confirm-change', requireReporterPortalOpen, requireR
       return res.status(429).json({ ok: false, code: 'OTP_VERIFY_RATE_LIMITED', message: 'Too many verification attempts. Please try again later.' });
     }
 
-    const verification = await verifyReporterOtpChallenge(nextEmail, REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE, otp);
+    const verification = await verifyReporterOtpChallenge(reporterDoc, nextEmail, REPORTER_PORTAL_EMAIL_CHANGE_OTP_PURPOSE, otp);
     if (!verification.ok) {
       logReporterOtp({
         email: nextEmail,
@@ -2481,9 +1963,6 @@ router.post('/profile/email/confirm-change', requireReporterPortalOpen, requireR
 
     clearRateLimit(otpVerifyAttempts, verifyLimitKey);
 
-    await saveOtpChallengeState(otpRecord, 'consumed', {
-      consumedAt: new Date(),
-    });
     logReporterOtp({
       email: nextEmail,
       action: 'email-change.verify-success',
@@ -2493,22 +1972,30 @@ router.post('/profile/email/confirm-change', requireReporterPortalOpen, requireR
     });
 
     const previousEmail = normalizeEmail(reporterDoc.email || reporterDoc.emailLower);
-    reporterDoc.email = nextEmail;
-    reporterDoc.emailLower = nextEmail;
-    reporterDoc.pendingPortalEmail = null;
-    reporterDoc.pendingPortalEmailRequestedAt = null;
-    reporterDoc.portalAuthVersion = (typeof reporterDoc.portalAuthVersion === 'number' ? reporterDoc.portalAuthVersion : 0) + 1;
-    await revokeReporterSessionsForReporter(reporterDoc._id, 'email_change');
-    await reporterDoc.save();
+    if ((await findMailboxCandidates(nextEmail)).length) {
+      return res.status(409).json({ ok: false, code: 'EMAIL_ALREADY_IN_USE', message: 'That email is already linked to another reporter account.' });
+    }
+    const updated = await ReporterContact.findOneAndUpdate({
+      ...currentAccountFilter(reporterDoc), pendingPortalEmail: nextEmail, pendingPortalEmailChallengeId: otpRecord.challengeId,
+    }, {
+      $set: { email: nextEmail, emailLower: nextEmail, reporterKey: nextEmail, pendingPortalEmail: null,
+        pendingPortalEmailRequestedAt: null, pendingPortalEmailChallengeId: null }, $inc: { portalAuthVersion: 1 },
+    }, { new: true });
+    if (!updated) return res.status(409).json({ ok: false, code: 'EMAIL_CHANGE_NOT_REQUESTED' });
+    await revokeOlderReporterSessions(updated, 'email_change');
+    await destroyReporterSession(req);
+    res.clearCookie('reporter_portal.sid', getReporterPortalCookieOptions(req));
+    clearReporterPortalSessionCookie(res, req);
+    clearReporterPortalLoginChallengeCookie(res, req);
 
-    await updateReporterSubmissionIdentity(reporterDoc, nextEmail, reporterDoc.fullName);
+    await updateReporterSubmissionIdentity(updated, nextEmail, updated.fullName);
     await logReporterActivity('reporter_portal_email_change_confirmed', previousEmail, { ip: getClientIp(req), nextEmail, reporterId: String(reporterDoc._id) });
 
     return res.status(200).json({
       ok: true,
       reverifyRequired: true,
       message: 'Email updated successfully. Please login again with the new email.',
-      profile: mapReporterProfile(reporterDoc),
+      profile: mapReporterProfile(updated),
     });
   } catch (error) {
     console.error('[reporter-portal][profile-email-confirm] failed');
@@ -2550,7 +2037,6 @@ router.get('/auth/challenge-session', requireReporterPortalOpen, async (req, res
         authenticated: false,
         challenge: {
           challengeId: pendingResult.pending.challengeId,
-          email: pendingResult.pending.email,
           emailMasked: maskEmail(pendingResult.pending.email),
           expiresAt: pendingResult.pending.expiresAt || null,
           status: 'pending',
@@ -2596,7 +2082,7 @@ router.get('/auth/session', requireReporterPortalOpen, async (req, res) => {
       action: 'start',
     }));
     const submissions = await loadOwnedSubmissions(req.reporterPortal);
-    const { summary } = buildSummary(submissions);
+    const { summary } = await buildSummary(submissions);
     const expiresAt = req.reporterPortalSession && req.reporterPortalSession.expiresAt
       ? new Date(req.reporterPortalSession.expiresAt)
       : req.reporterPortalTokenPayload && req.reporterPortalTokenPayload.exp
@@ -2634,7 +2120,7 @@ router.get('/auth/session', requireReporterPortalOpen, async (req, res) => {
   try {
     if (isReporterAuthCompatRequest(req)) {
       const { token } = getReporterPortalTokenDetails(req);
-      if (token) {
+      if (token || req.session?.reporter) {
         return requireReporterPortalAuth(req, res, (authError) => {
           if (authError) {
             logReporterAuthError('session', buildReporterDataLogContext(req, {
@@ -2673,7 +2159,6 @@ router.get('/auth/session', requireReporterPortalOpen, async (req, res) => {
           reporter: null,
           challenge: {
             challengeId: pendingResult.pending.challengeId,
-            email: pendingResult.pending.email,
             emailMasked: maskEmail(pendingResult.pending.email),
             expiresAt: pendingResult.pending.expiresAt || null,
             status: 'pending',
@@ -2737,7 +2222,7 @@ router.get('/dashboard/summary', requireReporterPortalOpen, requireReporterPorta
       action: 'start',
     }));
     const submissions = await loadOwnedSubmissions(req.reporterPortal);
-    const { summary } = buildSummary(submissions);
+    const { summary } = await buildSummary(submissions);
     logReporterDashboard('stats', buildReporterDataLogContext(req, {
       route: '/api/reporter-portal/dashboard/summary',
       action: 'success',
@@ -2765,7 +2250,7 @@ router.get('/submissions/stats', requireReporterPortalOpen, requireReporterPorta
       action: 'start',
     }));
     const submissions = await loadOwnedSubmissions(req.reporterPortal);
-    const stats = buildSummary(submissions);
+    const stats = await buildSummary(submissions);
     logReporterDashboard('stats', buildReporterDataLogContext(req, {
       route: '/api/reporter-portal/submissions/stats',
       action: 'success',
@@ -2789,7 +2274,6 @@ router.get('/submissions', requireReporterPortalOpen, requireReporterPortalAuth,
   try {
     const page = Math.max(parseInt(req.query && req.query.page || '1', 10), 1);
     const limit = Math.min(Math.max(parseInt(req.query && req.query.limit || '20', 10), 1), 100);
-    const status = String(req.query && req.query.status || '').trim();
     const q = String(req.query && req.query.q || '').trim().toLowerCase();
     logReporterSubmissions('list', buildReporterSubmissionLogContext(req, {
       returnedStatusCode: null,
@@ -2797,8 +2281,9 @@ router.get('/submissions', requireReporterPortalOpen, requireReporterPortalAuth,
     }));
 
     const submissions = await loadOwnedSubmissions(req.reporterPortal);
+    const publications = await resolveCommunityStoryPublications(submissions);
     const filtered = submissions.filter((submission) => {
-      if (!matchesPortalStatus(submission, status)) return false;
+      if (!matchesReporterStoryFilters(submission, publications.get(String(submission._id)), req.query)) return false;
       if (!q) return true;
       const haystack = [submission.headline, submission.body, submission.category, submission.desk, submission.track]
         .map((value) => String(value || '').toLowerCase())
@@ -2807,7 +2292,7 @@ router.get('/submissions', requireReporterPortalOpen, requireReporterPortalAuth,
     });
 
     const start = (page - 1) * limit;
-    const items = filtered.slice(start, start + limit).map(mapSubmission);
+    const items = filtered.slice(start, start + limit).map(doc => mapSubmission(doc, publications.get(String(doc._id))));
     logReporterSubmissions('list', buildReporterSubmissionLogContext(req, {
       action: 'success',
       resultCount: items.length,
@@ -2845,44 +2330,32 @@ router.get('/submissions/:id', requireReporterPortalOpen, requireReporterPortalA
     }
 
     const filter = buildReporterOwnershipFilter(req.reporterPortal);
-    const submission = await CommunitySubmission.findOne({ _id: id, ...filter });
+    const submission = await allowOwnerDrafts(CommunitySubmission.findOne({ _id: id, ...filter }), req.reporterPortal).lean();
     if (!submission) {
       return res.status(404).json({ ok: false, code: 'SUBMISSION_NOT_FOUND', message: 'Submission not found.' });
     }
 
-    return res.status(200).json({ ok: true, item: mapSubmission(submission) });
+    return res.status(200).json({ ok: true, item: mapSubmission(submission, await publicationFor(submission)) });
   } catch (error) {
     console.error('[reporter-portal][submission-detail] failed');
     return res.status(500).json({ ok: false, code: 'SUBMISSION_DETAIL_FAILED', message: 'Failed to load submission detail.' });
   }
 });
 
-router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
   try {
     const reporterDoc = req._reporterPortalDoc || await ReporterContact.findById(req.reporterPortal.reporterId);
     if (!reporterDoc) {
       return res.status(403).json({ ok: false, code: 'REPORTER_NOT_FOUND', message: 'Reporter account not found.' });
     }
 
-    const status = toStoredStatusForCreate(req.body && req.body.action);
-    const headline = String(req.body && req.body.headline || '').trim();
-    const story = String(req.body && (req.body.story || req.body.body) || '').trim();
+    draftWrite.validateInput(req.body);
+    const status = toStoredStatusForCreate(req.body.action);
+    const headline = (req.body.headline || '').trim();
+    const story = (req.body.story || req.body.body || '').trim();
     const normalizedCategory = normalizeCommunityReporterCategory(req.body && req.body.category);
-
-    if (status === 'SUBMITTED' && (!headline || !story)) {
-      return res.status(400).json({ ok: false, code: 'VALIDATION_FAILED', message: 'Headline and story are required before submission.' });
-    }
-    if (status === 'DRAFT' && !headline && !story) {
-      return res.status(400).json({ ok: false, code: 'VALIDATION_FAILED', message: 'Draft must contain a headline or story.' });
-    }
-    if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'category') && !normalizedCategory) {
-      return res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_FAILED',
-        message: `Category must be one of: ${COMMUNITY_REPORTER_CATEGORIES.join(', ')}`,
-      });
-    }
-    if (!normalizedCategory) {
+    draftWrite.validateContent(status, headline, story, req.body.generalEthicsAccepted);
+    if (!normalizedCategory && (status !== 'DRAFT' || Object.hasOwn(req.body, 'category'))) {
       return res.status(400).json({
         ok: false,
         code: 'VALIDATION_FAILED',
@@ -2890,24 +2363,12 @@ router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth
       });
     }
 
-    const { upsertReporterContactFromPayload } = require('../services/reporterContactService');
-    logReporterContactPipeline({
-      stage: 'portal.submit.incoming',
-      email: req.reporterPortal.email,
-      incomingPhone: req.body && (req.body.phone || req.body.contactPhone || null),
-      incomingWhatsapp: req.body && (req.body.whatsapp || req.body.whatsappNumber || null),
-      incomingCity: req.body && (req.body.city || (req.body.location && req.body.location.city) || reporterDoc.cityTownVillage || null),
-      incomingDistrict: req.body && (req.body.district || (req.body.location && req.body.location.district) || reporterDoc.districtName || null),
-      incomingState: req.body && (req.body.state || (req.body.location && req.body.location.state) || reporterDoc.stateName || null),
-      incomingCountry: req.body && (req.body.country || (req.body.location && req.body.location.country) || reporterDoc.country || null),
-      incomingBeat: req.body && (req.body.beat || req.body.primaryBeat || reporterDoc.primaryBeat || null),
-      incomingArea: req.body && (req.body.area || (req.body.location && req.body.location.area) || reporterDoc.areaName || null),
-      incomingAreaType: req.body && (req.body.areaType || reporterDoc.areaType || null),
-      incomingCoverageScope: req.body && (req.body.coverageScope || reporterDoc.coverageScope || null),
-      incomingOrganisation: req.body && (req.body.organisationName || req.body.organizationName || req.body.organization || reporterDoc.organisationName || null),
-      reporterContactId: reporterDoc && reporterDoc._id ? String(reporterDoc._id) : null,
-    });
-    await upsertReporterContactFromPayload({
+    const key = req.get('Idempotency-Key');
+    const draft = status === 'DRAFT' ? draftWrite.draftIdentity(req.reporterPortal, key, req.body) : null;
+    if (key !== undefined && !draft) {
+      return res.status(409).json({ ok: false, code: 'DRAFT_KEY_CONFLICT', message: 'To submit a saved draft, update its existing ID.' });
+    }
+    const contactPayload = {
       name: reporterDoc.fullName,
       email: req.reporterPortal.email,
       phone: req.body && (req.body.phone || req.body.contactPhone),
@@ -2924,12 +2385,14 @@ router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth
       portalAccessEnabled: reporterDoc.portalAccessEnabled !== false,
       portalAuthVersion: typeof reporterDoc.portalAuthVersion === 'number' ? reporterDoc.portalAuthVersion : 0,
       reporterType: reporterDoc.reporterType || 'community',
-    }).catch(() => null);
+    };
 
     const deskMeta = inferSubmissionDeskMetadata(req.body || {});
     const attachments = extractSubmissionAttachments(req.body || {});
-    const submission = await CommunitySubmission.create({
+    const record = {
+      ...(draft ? { ...draft, portalDraftPrivate: true } : { generalEthicsAccepted: true, generalEthicsAcceptedAt: new Date() }),
       reporterName: reporterDoc.fullName || 'Reporter',
+      originalLanguage: req.communityStoryLanguage,
       reporterEmail: req.reporterPortal.email,
       reporterEmailNorm: req.reporterPortal.email,
       name: reporterDoc.fullName || 'Reporter',
@@ -2943,7 +2406,7 @@ router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth
       track: deskMeta.track || null,
       status,
       reporterId: reporterDoc._id,
-      reporterAccountId: reporterDoc._id,
+      ...authenticatedOwnerFields(req.reporterPortal),
       sourceType: reporterDoc.reporterType === 'journalist' ? 'journalist' : 'community',
       reporterVerificationLevel: mapVerificationLevelForSubmission(reporterDoc),
       phone: String(req.body && (req.body.phone || req.body.contactPhone) || '').trim() || undefined,
@@ -2975,58 +2438,50 @@ router.post('/submissions', requireReporterPortalOpen, requireReporterPortalAuth
       mediaLink: attachments[0] && attachments[0].url ? attachments[0].url : undefined,
       ipAddress: req.ip ? String(req.ip) : undefined,
       userAgent: req.get('user-agent') ? String(req.get('user-agent')) : undefined,
-    });
-
-    applySubmissionPatch(submission, req.body || {}, reporterDoc);
-    if (typeof submission.save === 'function') {
-      await submission.save();
-    }
-
-    logReporterContactPipeline({
-      stage: 'portal.submit.stored-submission',
-      email: submission.reporterEmailNorm || submission.reporterEmail || submission.email || null,
-      incomingPhone: req.body && (req.body.phone || req.body.contactPhone || null),
-      incomingWhatsapp: req.body && (req.body.whatsapp || req.body.whatsappNumber || null),
-      storedPhone: submission.phone || submission.phoneNumber || submission.contactNumber || submission.contact?.phone || null,
-      storedWhatsapp: submission.whatsapp || submission.whatsappNumber || submission.contact?.whatsappNumber || null,
-      storedCity: submission.city || submission.location?.city || submission.locationDetail?.city || null,
-      storedDistrict: submission.district || submission.locationDetail?.district || null,
-      storedState: submission.state || submission.location?.state || submission.locationDetail?.state || null,
-      storedCountry: submission.country || submission.location?.country || submission.locationDetail?.country || null,
-      storedArea: submission.area || null,
-      storedAreaType: submission.areaType || null,
-      storedCoverageScope: submission.coverageScope || null,
-      storedBeat: submission.beat || null,
-      storedOrganisation: submission.organisationName || null,
-      reporterContactId: submission.reporterId ? String(submission.reporterId) : (reporterDoc && reporterDoc._id ? String(reporterDoc._id) : null),
-      reporterAccountId: submission.reporterAccountId ? String(submission.reporterAccountId) : (reporterDoc && reporterDoc._id ? String(reporterDoc._id) : null),
-    });
-
+    };
+    applySubmissionPatch(record, req.body, reporterDoc);
+    let submission;
+    let created = true;
     try {
-      const { resolveAndAttachForSubmission } = require('../services/reporterIdentityResolution.service');
-      await resolveAndAttachForSubmission(submission, { req });
-    } catch (_) {}
-
-    return res.status(201).json({ ok: true, item: mapSubmission(submission) });
+      submission = await CommunitySubmission.create(record);
+    } catch (err) {
+      if (!draft || err.code !== 11000 || err.keyPattern?._id !== 1) throw err;
+      submission = await allowOwnerDrafts(CommunitySubmission.findOne({
+        ...draft, ...buildReporterOwnershipFilter(req.reporterPortal), status: 'DRAFT', portalDraftPrivate: true,
+      }), req.reporterPortal);
+      if (!submission) return res.status(409).json({ ok: false, code: 'DRAFT_KEY_CONFLICT',
+        message: 'The draft request differs or the draft is no longer editable. Reload My Stories.' });
+      created = false;
+    }
+    if (!draft) {
+      try {
+        await require('../services/reporterContactService').upsertReporterContactFromPayload(contactPayload);
+        await require('../services/reporterIdentityResolution.service').resolveAndAttachForSubmission(submission, { req });
+      } catch (_) { console.warn('[reporter-portal] submitted story directory sync deferred'); }
+    }
+    return res.status(created ? 201 : 200).json({ ok: true, ...(draft ? { created } : {}),
+      item: mapSubmission(submission, await publicationFor(submission)) });
   } catch (error) {
+    if (draftWrite.validationResponse(res, error)) return;
     console.error('[reporter-portal][create-submission] failed');
     return res.status(500).json({ ok: false, code: 'SUBMISSION_CREATE_FAILED', message: 'Failed to create submission.' });
   }
 });
 
-router.patch('/submissions/:id', requireReporterPortalOpen, requireReporterPortalAuth, async (req, res) => {
+router.patch('/submissions/:id', requireReporterPortalOpen, requireReporterPortalAuth, readCommunityStoryLanguage, async (req, res) => {
   try {
     const id = String(req.params && req.params.id || '').trim();
-    if (!mongoose.isValidObjectId(id)) {
+    if (!mongoose.isObjectIdOrHexString(id)) {
       return res.status(400).json({ ok: false, code: 'INVALID_SUBMISSION_ID', message: 'Invalid submission id.' });
     }
 
     const filter = buildReporterOwnershipFilter(req.reporterPortal);
-    const submission = await CommunitySubmission.findOne({ _id: id, ...filter });
+    const submission = await allowOwnerDrafts(CommunitySubmission.findOne({ _id: id, ...filter }), req.reporterPortal);
     if (!submission) {
       return res.status(404).json({ ok: false, code: 'SUBMISSION_NOT_FOUND', message: 'Submission not found.' });
     }
 
+    draftWrite.validateInput(req.body);
     if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'category') && !normalizeCommunityReporterCategory(req.body.category)) {
       return res.status(400).json({
         ok: false,
@@ -3035,31 +2490,47 @@ router.patch('/submissions/:id', requireReporterPortalOpen, requireReporterPorta
       });
     }
 
-    if (!canEditSubmission(submission)) {
+    const evidence = await publicationFor(submission);
+    if (!canEditSubmission(submission, evidence)) {
       return res.status(409).json({ ok: false, code: 'SUBMISSION_NOT_EDITABLE', message: 'This submission can no longer be edited.' });
     }
 
-    const nextStatus = toStoredStatusForUpdate(getSubmissionPortalStatus(submission), req.body && req.body.action);
+    const priorStatus = submission.status;
+    const nextStatus = toStoredStatusForUpdate(getCommunityReviewStatus(submission), req.body.action);
+    if (req.communityStoryLanguage) submission.originalLanguage = req.communityStoryLanguage;
     applySubmissionPatch(submission, req.body || {}, req.reporterPortal);
 
-    if (nextStatus === 'SUBMITTED' && (!String(submission.headline || '').trim() || !String(submission.body || '').trim())) {
-      return res.status(400).json({ ok: false, code: 'VALIDATION_FAILED', message: 'Headline and story are required before submission.' });
+    draftWrite.validateContent(nextStatus, submission.headline?.trim(), submission.body?.trim(), req.body.generalEthicsAccepted);
+    if (nextStatus === 'SUBMITTED') {
+      if (!normalizeCommunityReporterCategory(submission.category)) {
+        return res.status(400).json({ ok: false, code: 'VALIDATION_FAILED', message: 'A supported story category is required.' });
+      }
+      submission.generalEthicsAccepted = true;
+      submission.generalEthicsAcceptedAt = new Date();
+      submission.portalDraftPrivate = false;
     }
 
     if (nextStatus) submission.status = nextStatus;
-    submission.reporterId = submission.reporterId || req.reporterPortal.reporterId;
-    submission.reporterAccountId = submission.reporterAccountId || req.reporterPortal.reporterId;
     submission.reporterEmailNorm = submission.reporterEmailNorm || req.reporterPortal.email;
 
+    // Mongoose passes document-save conditions directly to the driver; unlike
+    // findOne(), it does not cast the session's account ID to a BSON ObjectId.
+    const ownerId = new mongoose.Types.ObjectId(filter.submittedByAccountId);
+    submission.$where = { ...filter, submittedByAccountId: ownerId, reporterAccountId: ownerId,
+      status: priorStatus, linkedArticleId: null, articleId: null, publishedAt: null,
+      __v: submission.__v == null ? { $exists: false } : submission.__v };
+    submission.increment();
     await submission.save();
+    delete submission.$where;
 
-    try {
+    if (nextStatus !== 'DRAFT') try {
       const { resolveAndAttachForSubmission } = require('../services/reporterIdentityResolution.service');
       await resolveAndAttachForSubmission(submission, { req });
-    } catch (_) {}
+    } catch (_) { console.warn('[reporter-portal] submitted story directory sync deferred'); }
 
-    return res.status(200).json({ ok: true, item: mapSubmission(submission) });
+    return res.status(200).json({ ok: true, item: mapSubmission(submission, evidence) });
   } catch (error) {
+    if (draftWrite.validationResponse(res, error)) return;
     console.error('[reporter-portal][update-submission] failed');
     return res.status(500).json({ ok: false, code: 'SUBMISSION_UPDATE_FAILED', message: 'Failed to update submission.' });
   }

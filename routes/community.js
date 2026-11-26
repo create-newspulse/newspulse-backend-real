@@ -1,12 +1,13 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const { reporterReceipt } = require('../services/reporterSubmissionAccess');
+const { readCommunityStoryLanguage } = require('../middleware/lang');
 const { validateReporterDocumentReference } = require('../lib/privateReporterDocuments');
 const YouthPulseSubmission = require('../models/YouthPulseSubmission');
 const { runCommunityAiReview } = require('../services/communityAiReview');
 const {
   buildYouthPulseSubmissionCreate,
-  toYouthPulseAdminDto,
   validateYouthPulsePublicPayload,
 } = require('../services/youthPulseSubmission.service');
 const { syncYouthPulseContributorStats, upsertYouthPulseContributor } = require('../services/youthPulseContributor.service');
@@ -47,7 +48,7 @@ function summarizeYouthPulsePayload(body = {}) {
 function logYouthPulsePublic(event, payload) {
   if (!shouldLogYouthPulsePublic()) return;
   try {
-    console.log(`[YOUTH_PULSE][public] ${event}`, payload);
+    console.log(`[YOUTH_PULSE][public] ${event}`, { hasStory: payload.hasStory, storyLength: payload.storyLength });
   } catch (_) {}
 }
 
@@ -234,17 +235,17 @@ async function createYouthPulseSubmission(req, res) {
       ok: true,
       message: 'Youth Pulse submission received for editorial review',
       submissionId: String(submission._id),
-      item: toYouthPulseAdminDto(submission.toObject ? submission.toObject() : submission),
+      item: { ...reporterReceipt(submission), sourceType: 'youth_pulse', articleLinked: false },
     });
   } catch (err) {
-    console.error('[YOUTH_PULSE][create] error', err);
+    console.error('[YOUTH_PULSE][create] failed');
     logYouthPulsePublic('submission_failed', {
       name: err?.name || null,
       message: err?.message || null,
       validationKeys: err?.errors ? Object.keys(err.errors) : [],
     });
     if (err && err.name === 'ValidationError') {
-      return res.status(400).json({ success: false, ok: false, message: 'Validation error', details: err.errors });
+      return res.status(400).json({ success: false, ok: false, message: 'Validation error', fields: Object.keys(err.errors || {}) });
     }
     return res.status(500).json({ success: false, ok: false, message: 'Failed to submit Youth Pulse story' });
   }
@@ -254,7 +255,7 @@ router.post('/youth-pulse/submissions', createYouthPulseSubmission);
 router.post('/submissions/youth-pulse', createYouthPulseSubmission);
 
 // Phase-1 public submission endpoint (POST /api/community/submissions)
-router.post('/submissions', validateReporterDocumentReference, async (req, res) => {
+router.post('/submissions', validateReporterDocumentReference, readCommunityStoryLanguage, async (req, res) => {
   try {
     const b = req.body || {};
     const deskMeta = inferSubmissionDeskMetadata(b);
@@ -316,6 +317,7 @@ router.post('/submissions', validateReporterDocumentReference, async (req, res) 
     // Build submissionData with safe defaults
     const submissionData = {
       userName,
+      originalLanguage: req.communityStoryLanguage,
       reporterName: userName,
       name: userName,
       email,
@@ -371,7 +373,7 @@ router.post('/submissions', validateReporterDocumentReference, async (req, res) 
         reporterType: 'community',
       });
     } catch (err) {
-      console.error('[COMMUNITY_SUBMISSION][contact-upsert] failed', err?.message || err);
+      console.error('[COMMUNITY_SUBMISSION][contact-upsert] failed');
     }
 
     // Optional AI review step (non-blocking)
@@ -394,42 +396,17 @@ router.post('/submissions', validateReporterDocumentReference, async (req, res) 
       saved.aiTipOnlySuggested = ai.aiTipOnlySuggested;
       await saved.save();
     } catch (aiErr) {
-      console.error('[COMMUNITY_SUBMISSION][ai-review] failed', aiErr?.message || aiErr);
+      console.error('[COMMUNITY_SUBMISSION][ai-review] failed');
       // Do not fail request
     }
 
     return res.status(201).json({
       success: true,
       ok: true,
-      item: {
-        id: saved._id.toString(),
-        userName: saved.userName || saved.reporterName || saved.name,
-        email: saved.email || saved.reporterEmail,
-        city: saved.city || (saved.location && saved.location.city) || null,
-        state: saved.state || null,
-        country: saved.country || null,
-        ageGroup: saved.ageGroup || saved.reporterAgeGroup || null,
-        headline: saved.headline,
-        body: saved.body,
-        category: saved.category,
-        desk: saved.desk || null,
-        track: saved.track || null,
-        submissionType: saved.submissionType || null,
-        intakeSource: saved.intakeSource || null,
-        attachments: Array.isArray(saved.attachments) ? saved.attachments : [],
-        mediaLink: saved.mediaLink || null,
-        status: saved.status,
-        aiTitle: saved.aiTitle || null,
-        aiBody: saved.aiBody || null,
-        riskScore: saved.riskScore || 0,
-        flags: Array.isArray(saved.flags) ? saved.flags : [],
-        policyNotes: saved.policyNotes || null,
-        createdAt: saved.createdAt,
-        updatedAt: saved.updatedAt,
-      }
+      item: reporterReceipt(saved),
     });
   } catch (err) {
-    console.error('[COMMUNITY_SUBMISSION][create] error', err);
+    console.error('[COMMUNITY_SUBMISSION][create] failed');
     if (err && err.name === 'ValidationError') {
       const fieldErrors = Object.keys(err.errors || {}).map((field) => ({
         field,

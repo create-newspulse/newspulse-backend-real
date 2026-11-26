@@ -47,7 +47,7 @@ const StatsSchema = new mongoose.Schema({
   publishedStories: { type: Number, default: 0 },
   firstStoryAt: { type: Date },
   lastStoryAt: { type: Date },
-  lastStoryTitle: { type: String, trim: true },
+  lastStoryTitle: { type: String, trim: true, select: false },
 }, { _id: false });
 
 const ManualOverrideFieldSchema = new mongoose.Schema({
@@ -128,6 +128,7 @@ const ReporterContactSchema = new mongoose.Schema({
   lastPortalLoginAt: { type: Date, default: null },
   pendingPortalEmail: { type: String, trim: true, lowercase: true, default: null, index: true },
   pendingPortalEmailRequestedAt: { type: Date, default: null },
+  pendingPortalEmailChallengeId: { type: String, default: null, select: false },
 
   organisationName: { type: String, trim: true },
   organisationType: { type: String, enum: ['print', 'tv', 'radio', 'digital', 'freelance', 'other'] },

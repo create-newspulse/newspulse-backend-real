@@ -3,17 +3,19 @@ const assert = require('node:assert/strict');
 const request = require('supertest');
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_jwt_secret';
-const jwt = require('jsonwebtoken');
-
 const app = require('../server');
 const CommunitySubmission = require('../models/CommunitySubmission');
+const accounts = require('./helpers/accountAuthFixture').accountAuthFixture();
+test.beforeEach(t => {
+  accounts.install(t);
+  // This route contract test does not install a DB; the real resolver has separate DB coverage.
+  t.mock.method(require('../services/communityStoryPublication'), 'resolveCommunityStoryPublications', async docs =>
+    new Map(docs.map(d => [String(d._id), { publicationStatus: d.linkedArticleId ? 'unverified' : 'not_published',
+      isPublished: false, publicUrl: null }])));
+});
 
 test('Admin my-stories: escapes regex metacharacters in search and supports /admin-api alias', async () => {
-  const token = jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role: 'admin', tokenVersion: 0, type: 'access' },
-    process.env.JWT_SECRET,
-    { expiresIn: '1h' },
-  );
+  const token = accounts.token('founder');
 
   const calls = { find: [], count: [] };
 
@@ -106,12 +108,8 @@ test('Admin my-stories: escapes regex metacharacters in search and supports /adm
   }
 });
 
-test('Admin my-stories: computes isPublished from linked News/Article and normalizes category', async () => {
-  const token = jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role: 'admin', tokenVersion: 0, type: 'access' },
-    process.env.JWT_SECRET,
-    { expiresIn: '1h' },
-  );
+test('Admin my-stories: raw linked News status cannot override unverified evidence', async () => {
+  const token = accounts.token('founder');
 
   const originalFind = CommunitySubmission.find;
   const originalCount = CommunitySubmission.countDocuments;
@@ -181,8 +179,9 @@ test('Admin my-stories: computes isPublished from linked News/Article and normal
     const b = res.body.items[1];
     assert.equal(b.reporterName, 'Bob');
     assert.equal(b.category, 'international');
-    assert.equal(b.isPublished, true);
-    assert.equal(b.publicationStatus, 'published');
+    assert.equal(b.isPublished, false);
+    assert.equal(b.publicationStatus, 'unverified');
+    assert.equal(b.publicUrl, null);
     // Gujarati script should not be mislabeled as EN.
     assert.equal(b.language, 'gu');
     assert.equal(b.linkedArticleId, '111111111111111111111111');
@@ -194,11 +193,7 @@ test('Admin my-stories: computes isPublished from linked News/Article and normal
 });
 
 test('Admin my-stories: deleted-state capability flags work for legacy status=DELETED without isDeleted', async () => {
-  const token = jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role: 'admin', tokenVersion: 0, type: 'access' },
-    process.env.JWT_SECRET,
-    { expiresIn: '1h' },
-  );
+  const token = accounts.token('founder');
 
   const originalFind = CommunitySubmission.find;
   const originalCount = CommunitySubmission.countDocuments;
@@ -257,11 +252,7 @@ test('Admin my-stories: deleted-state capability flags work for legacy status=DE
 });
 
 test('Admin my-stories: infers category from headline when explicit category is missing', async () => {
-    const token = jwt.sign(
-      { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role: 'admin', tokenVersion: 0, type: 'access' },
-      process.env.JWT_SECRET,
-      { expiresIn: '1h' },
-    );
+    const token = accounts.token('founder');
 
     const originalFind = CommunitySubmission.find;
     const originalCount = CommunitySubmission.countDocuments;
@@ -336,12 +327,11 @@ test('Admin my-stories: infers category from headline when explicit category is 
 
 });
 
-test('Admin my-stories: uses resolved public copy (__publicCopy) for published state and articleId', async () => {
-  const token = jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role: 'admin', tokenVersion: 0, type: 'access' },
-    process.env.JWT_SECRET,
-    { expiresIn: '1h' },
-  );
+test('Admin my-stories: uses only the publication resolver for public copy ID and link', async t => {
+  const token = accounts.token('founder');
+  t.mock.method(require('../services/communityStoryPublication'), 'resolveCommunityStoryPublications', async docs =>
+    new Map(docs.map(d => [String(d._id), { publicationStatus: 'published', isPublished: true,
+      publicArticleId: '222222222222222222222222', publicUrl: '/api/public/news/verified' }])));
 
   const originalFind = CommunitySubmission.find;
   const originalCount = CommunitySubmission.countDocuments;

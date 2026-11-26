@@ -4,6 +4,9 @@ const otpTokenSchema = new mongoose.Schema({
   email: { type: String, required: true, lowercase: true, trim: true },
   purpose: { type: String, required: true, trim: true, default: 'admin_otp' },
   challengeId: { type: String, trim: true, index: true },
+  // Reporter challenges are bound to the issuing account and its current standing.
+  reporterId: { type: mongoose.Schema.Types.ObjectId, ref: 'ReporterContact' },
+  portalAuthVersion: Number,
   codeHash: { type: String, required: true },
   expiresAt: { type: Date, required: true },
   status: {

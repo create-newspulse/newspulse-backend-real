@@ -548,6 +548,7 @@ for (const scenario of [
     const { ids, publication } = seedGroup(state);
     enableJobStorage(context);
     const originalContent = Object.fromEntries(state.rows.News.map(doc => [doc.language, doc.content]));
+    const projectionIds = state.rows.Article.map(doc => doc._id);
     const google = require('../services/googleTranslationService');
     context.mock.method(google, 'translateText', async (text, _from, to) => ({ ok: true, text: `${to} ${text}` }));
     const update = models.News.findOneAndUpdate;
@@ -601,8 +602,15 @@ for (const scenario of [
     if (scenario.committed.length) {
       const tags = state.invalidations[0].tags.filter(tag => tag.startsWith('article:')).sort();
       const committedIds = state.rows.News.filter(doc => scenario.committed.includes(doc.language)).map(doc => `article:${doc._id}`).sort();
-      assert.deepEqual(tags, committedIds);
+      // Each synchronized public projection carries the committed language buckets.
+      for (const copy of state.rows.Article) for (const lang of scenario.committed) {
+        assert.equal(copy.translationStatus[lang], 'ready');
+        assert.equal(copy.translations[lang].content, `${lang} ${originalContent.en}`);
+      }
+      assert.deepEqual(tags, [...committedIds, ...projectionIds.map(id => `article:${id}`)].sort());
       assert.equal(result.revalidation.ok, !scenario.deliveryFails);
+      assert.equal(result.revalidation.delivered, !scenario.deliveryFails);
+      if (scenario.deliveryFails) assert.equal(result.revalidation.code, 'PUBLIC_REVALIDATION_FAILED');
     }
   });
 }

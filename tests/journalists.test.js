@@ -2,16 +2,18 @@ const test = require('node:test');
 const assert = require('node:assert');
 const request = require('supertest');
 process.env.NODE_ENV = 'test';
-require('dotenv').config();
+test.mock.method(require('dotenv'), 'config', () => ({ parsed: {} }));
 
 // Minimal env required for admin auth middleware (uses JWT_SECRET)
-process.env.JWT_SECRET = process.env.JWT_SECRET || 'local-test-jwt-key';
+process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
 
 const app = require('../server');
 
 // Monkey-patch ReporterContact & CommunitySubmission DB methods to avoid real Mongo requirement in NODE_ENV=test.
 const ReporterContact = require('../models/ReporterContact');
 const CommunitySubmission = require('../models/CommunitySubmission');
+// This fixture has submission rows only; it never creates a published CMS copy.
+test.mock.method(require('../services/communityPublicationCounts'), 'countPublishedSubmissions', async () => 0);
 
 let storedContacts = new Map(); // key: email -> contact object
 let submissions = []; // store submission docs
@@ -128,7 +130,7 @@ test('Journalist apply endpoint sets pending status', async () => {
   assert.strictEqual(res.body.message, 'Application received');
 });
 
-test('Community submission includes reporterId and verification fields', async () => {
+test('Community submission stores directory linkage and verification without returning them in a public receipt', async () => {
   // Ensure contact exists first via journalist apply (pending)
   await request(app).post('/api/journalists/apply').send({
     name: 'Test Journalist',
@@ -154,17 +156,20 @@ test('Community submission includes reporterId and verification fields', async (
     })
     .set('Accept', 'application/json');
   assert.strictEqual(res.statusCode, 201);
-  assert.ok(res.body.item.reporterId === null || typeof res.body.item.reporterId === 'string');
-  assert.ok(['community', 'journalist'].includes(res.body.item.sourceType));
-  assert.ok(['unverified', 'journalist_pending', 'journalist_verified'].includes(res.body.item.reporterVerificationLevel));
+  const stored = submissions.at(-1);
+  assert.ok(stored.reporterId);
+  assert.ok(['community', 'journalist'].includes(stored.sourceType));
+  assert.ok(['unverified', 'journalist_pending', 'journalist_verified'].includes(stored.reporterVerificationLevel));
+  assert.equal(res.body.item.id, String(stored._id));
+  for (const key of ['reporterId', 'sourceType', 'reporterVerificationLevel', 'email']) assert.equal(Object.hasOwn(res.body.item, key), false);
 });
 
 test('Phase-1 /api/community-reporter/submit upserts contact and returns string id', async () => {
   const res = await request(app)
     .post('/api/community-reporter/submit')
     .send({
-      name: 'Kiran Parmar',
-      email: 'krn85397@gmail.com',
+      name: 'Fixture contributor',
+      email: 'receipt@example.invalid',
       location: 'Ahmedabad, Gujarat',
       category: 'General Tip',
       headline: 'Hello',
@@ -176,5 +181,5 @@ test('Phase-1 /api/community-reporter/submit upserts contact and returns string 
   assert.strictEqual(res.statusCode, 201);
   assert.strictEqual(res.body.success, true);
   assert.strictEqual(typeof res.body.id, 'string');
-  assert.ok(storedContacts.has('krn85397@gmail.com'));
+  assert.ok(storedContacts.has('receipt@example.invalid'));
 });

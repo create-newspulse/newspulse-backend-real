@@ -4,7 +4,9 @@ const request = require('supertest');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 
-process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_jwt_secret';
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+test.mock.method(require('dotenv'), 'config', () => ({ parsed: {} }));
 
 const app = require('../server');
 const CommunitySubmission = require('../models/CommunitySubmission');
@@ -13,10 +15,15 @@ const Article = require('../models/Article');
 const ReporterStoryLink = require('../models/ReporterStoryLink');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const SiteSettings = require('../models/SiteSettings');
+const users = {
+  admin: { _id: '507f1f77bcf86cd799439011', email: 'desk-admin@example.invalid', role: 'admin' },
+  editor: { _id: '507f1f77bcf86cd799439012', email: 'desk-editor@example.invalid', role: 'editor' },
+};
 
 function makeToken(role) {
   return jwt.sign(
-    { sub: '507f1f77bcf86cd799439011', email: 'admin@newspulse.ai', role, tokenVersion: 0, type: 'access' },
+    { sub: users[role]._id, role, tokenVersion: 0, type: 'access' },
     process.env.JWT_SECRET,
     { expiresIn: '1h' },
   );
@@ -24,20 +31,28 @@ function makeToken(role) {
 
 function forceMongoReady() {
   const original = mongoose.connection.readyState;
+  const originalDb = mongoose.connection.db;
+  mongoose.connection.db = {};
   mongoose.connection.readyState = 1;
-  return () => { mongoose.connection.readyState = original; };
+  return () => { mongoose.connection.readyState = original; mongoose.connection.db = originalDb; };
 }
 
 function stubUserLookups() {
   const originalFindById = User.findById;
   const originalFindOne = User.findOne;
+  const originalPolicy = SiteSettings.findOne;
 
-  User.findById = () => ({ lean: () => Promise.resolve(null) });
+  User.findById = id => ({ lean: async () => {
+    const user = Object.values(users).find(row => row._id === String(id));
+    return user && { ...user, status: 'active', tokenVersion: 0, moduleAccessStates: { communityReporterQueue: 'enabled' } };
+  } });
   User.findOne = () => ({ lean: () => Promise.resolve(null) });
+  SiteSettings.findOne = async () => ({ adminModulePolicy: { version: 1, modulePolicies: { communityReporterQueue: 'available' } } });
 
   return () => {
     User.findById = originalFindById;
     User.findOne = originalFindOne;
+    SiteSettings.findOne = originalPolicy;
   };
 }
 
@@ -415,19 +430,22 @@ test('Community Story Desk: permanent delete is founder/admin-only', async () =>
   const restoreMongo = forceMongoReady();
   const restoreUser = stubUserLookups();
   const restoreAudit = stubAuditCreate();
-  const token = makeToken('staff');
-  const id = '507f1f77bcf86cd799439014';
-
-  // No need to stub DB calls; permission should fail first.
-  const res = await request(app)
-    .delete(`/admin-api/admin/community/my-stories/${id}/permanent`)
-    .set('Authorization', `Bearer ${token}`);
-
-  assert.equal(res.status, 403);
-  assert.equal(res.body.code, 'FORBIDDEN');
-  restoreAudit();
-  restoreUser();
-  restoreMongo();
+  try {
+    const token = makeToken('editor');
+    const path = '/admin-api/admin/community/my-stories/:storyId/permanent';
+    const route = app._router.stack.find(layer => layer.route?.path === path && layer.route.methods.delete).route;
+    const guard = route.stack[0].handle;
+    assert.equal(guard, require('../middleware/communityReporterAccess').requireQueueManagement);
+    const fixture = require('express')();
+    fixture.get('/guard', guard, () => assert.fail('a granted editor is not a queue manager'));
+    const res = await request(fixture).get('/guard').auth(token, { type: 'bearer' });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'FORBIDDEN');
+  } finally {
+    restoreAudit();
+    restoreUser();
+    restoreMongo();
+  }
 });
 
 test('Community Story Desk: permanent delete does not affect linked live article visibility', async () => {

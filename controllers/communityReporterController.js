@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const CommunityReport = require('../models/CommunityReport');
 const CommunitySubmission = require('../models/CommunitySubmission');
 const ReporterContact = require('../models/ReporterContact');
+const ReporterSession = require('../models/ReporterSession');
 const ReporterProfile = require('../models/ReporterProfile');
 const ReporterContactMethod = require('../models/ReporterContactMethod');
 const ReporterBeat = require('../models/ReporterBeat');
@@ -16,13 +17,18 @@ const { normalizeEmail } = require('../lib/normalizeEmail');
 let CommunityStory = null;
 try { CommunityStory = require('../models/CommunityStory'); } catch (_) { /* optional model */ }
 const CommunitySubmissionModel = require('../models/CommunitySubmission');
+const { applyGroupedPublicationCounts } = require('../services/communityPublicationCounts');
+const { editorialReferenceStages } = require('../services/reporterDraftScope');
 const { upsertReporterContact } = require('../services/reporterContactService');
+const { updateReporterStanding } = require('../services/reporterPortalSessionService');
+const { canonicalMailbox, findMailboxCandidates, isGeneration } = require('../services/reporterPortalAccount');
 const {
   findReporterContactByIdentifier,
-  deriveReporterStatsFromSubmissionsByEmail,
+  deriveReporterDirectoryStats,
 } = require('../services/reporterLookup.service');
 const {
   buildCommunitySubmissionAdminFilter,
+  COMMUNITY_REVIEW_LABELS,
   getSubmissionDeskMetadata,
 } = require('../services/communitySubmissionWorkflow');
 
@@ -979,10 +985,7 @@ async function _aggregateSubmissionStatsByContactKey(contactKeys) {
   const keys = contactKeys.map(k => String(k || '').trim()).filter(Boolean);
   if (keys.length === 0) return new Map();
 
-  const approvedStatuses = ['approved', 'published', 'approve', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app'];
-  const publishedStatuses = ['published', 'publish', 'published_final'];
-  const pendingStatuses = ['new', 'pending', 'under_review', 'ai_reviewed', 'pending_founder', 'pending_founder_review', 'underreview', 'review'];
-  const rejectedStatuses = ['rejected', 'reject', 'trash', 'discarded', 'archived'];
+  const { approved: approvedStatuses, pending: pendingStatuses, rejected: rejectedStatuses } = COMMUNITY_REVIEW_LABELS;
   const withdrawnStatuses = ['withdrawn'];
 
   const pipeline = [
@@ -1034,26 +1037,31 @@ async function _aggregateSubmissionStatsByContactKey(contactKeys) {
       },
     },
     { $match: { contactKey: { $in: keys } } },
+    { $sort: { createdAt: 1, _id: 1 } },
     {
       $group: {
         _id: '$contactKey',
+        firstStoryAt: { $min: '$createdAt' },
+        lastStoryTitle: { $last: '$headline' },
         totalStories: { $sum: 1 },
         approvedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', approvedStatuses] }, 1, 0] } },
         pendingStories: { $sum: { $cond: [{ $in: ['$_statusNorm', pendingStatuses] }, 1, 0] } },
         rejectedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', rejectedStatuses] }, 1, 0] } },
         withdrawnStories: { $sum: { $cond: [{ $in: ['$_statusNorm', withdrawnStatuses] }, 1, 0] } },
-        publishedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', publishedStatuses] }, 1, 0] } },
         lastStoryAt: { $max: '$createdAt' },
       },
     },
   ];
 
   const rows = await CommunitySubmission.aggregate(pipeline);
+  await applyGroupedPublicationCounts(CommunitySubmission, pipeline, rows);
   const map = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
     const k = row && row._id !== undefined && row._id !== null ? String(row._id) : '';
     if (!k) continue;
     map.set(k, {
+      firstStoryAt: row.firstStoryAt || null,
+      lastStoryTitle: row.lastStoryTitle || null,
       totalStories: Number(row.totalStories || 0),
       approvedStories: Number(row.approvedStories || 0),
       pendingStories: Number(row.pendingStories || 0),
@@ -1172,21 +1180,11 @@ async function deactivateReporterContact(req, res) {
     if (!_isMongoReady()) return _jsonError(res, 503, { code: 'DB_NOT_READY', message: 'Database not connected' });
     if (!_isValidObjectId(id)) return _jsonError(res, 400, { code: 'INVALID_CONTACT_ID', message: 'Invalid contact id' });
 
-    const contact = await ReporterContact.findById(id).lean();
-    if (!contact) return _jsonError(res, 404, { code: 'CONTACT_NOT_FOUND', message: 'Reporter contact not found' });
-
     const reason = req.body?.reason ? String(req.body.reason).trim() : null;
-    await ReporterContact.updateOne(
-      { _id: id },
-      {
-        $set: {
-          status: 'suspended',
-          suspendedAt: new Date(),
-          suspendedBy: actor,
-          ...(reason ? { suspendedReason: reason } : {}),
-        },
-      }
-    );
+    const contact = await updateReporterStanding(id, {
+      $set: { status: 'suspended', suspendedAt: new Date(), suspendedBy: actor, ...(reason ? { suspendedReason: reason } : {}) },
+    }, 'deactivated');
+    if (!contact) return _jsonError(res, 404, { code: 'CONTACT_NOT_FOUND', message: 'Reporter contact not found' });
 
     await logAudit(req, 'COMMUNITY_REPORTER_CONTACT_DEACTIVATE', id, { entity: 'ReporterContact', reason });
     return res.status(200).json({ success: true, id, status: 'suspended' });
@@ -1856,11 +1854,11 @@ function _mergeDirectoryStats(contact, aggregatedStats) {
     pendingStories: Number(aggregatedStats?.pendingStories ?? stats.pendingStories ?? 0),
     rejectedStories: Number(aggregatedStats?.rejectedStories ?? stats.rejectedStories ?? 0),
     withdrawnStories: Number(aggregatedStats?.withdrawnStories ?? stats.withdrawnStories ?? 0),
-    publishedStories: Number(aggregatedStats?.publishedStories ?? stats.publishedStories ?? 0),
-    firstStoryAt: _toIsoOrNull(stats.firstStoryAt || null),
-    lastStoryAt: _toIsoOrNull(aggregatedStats?.lastStoryAt || stats.lastStoryAt || null),
-    lastSubmissionAt: _toIsoOrNull(stats.lastSubmissionAt || aggregatedStats?.lastStoryAt || null),
-    lastStoryTitle: _firstNonEmptyString(stats.lastStoryTitle),
+    publishedStories: Number(aggregatedStats?.publishedStories ?? 0),
+    firstStoryAt: _toIsoOrNull(aggregatedStats?.firstStoryAt),
+    lastStoryAt: _toIsoOrNull(aggregatedStats?.lastStoryAt),
+    lastSubmissionAt: _toIsoOrNull(aggregatedStats?.lastStoryAt),
+    lastStoryTitle: _firstNonEmptyString(aggregatedStats?.lastStoryTitle),
   };
   return merged;
 }
@@ -2141,7 +2139,7 @@ function _mapSubmissionVerificationToDirectory(value, reporterType) {
 }
 
 async function _aggregateReporterDirectorySubmissionSources() {
-  const rows = await CommunitySubmission.aggregate([
+  const pipeline = [
     {
       $match: {
         isDeleted: { $ne: true },
@@ -2240,19 +2238,18 @@ async function _aggregateReporterDirectorySubmissionSources() {
         reporterType: { $last: '$sourceType' },
         verificationLevel: { $last: '$reporterVerificationLevel' },
         totalStories: { $sum: 1 },
-        approvedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', ['approved', 'published', 'approve', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app']] }, 1, 0] } },
-        pendingStories: { $sum: { $cond: [{ $in: ['$_statusNorm', ['new', 'pending', 'under_review', 'underreview', 'ai_reviewed', 'pending_founder', 'pending_founder_review', 'pendingfounder']] }, 1, 0] } },
-        rejectedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', ['rejected', 'reject', 'trash', 'discarded', 'archived']] }, 1, 0] } },
+        approvedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', COMMUNITY_REVIEW_LABELS.approved] }, 1, 0] } },
+        pendingStories: { $sum: { $cond: [{ $in: ['$_statusNorm', COMMUNITY_REVIEW_LABELS.pending] }, 1, 0] } },
+        rejectedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', COMMUNITY_REVIEW_LABELS.rejected] }, 1, 0] } },
         withdrawnStories: { $sum: { $cond: [{ $eq: ['$_statusNorm', 'withdrawn'] }, 1, 0] } },
-        publishedStories: { $sum: { $cond: [{ $or: [{ $ne: ['$linkedArticleId', null] }, { $in: ['$_statusNorm', ['published', 'publish', 'published_final']] }] }, 1, 0] } },
         firstStoryAt: { $min: '$createdAt' },
         lastStoryAt: { $max: '$createdAt' },
         lastStoryTitle: { $last: '$headline' },
       },
     },
-  ]);
-
-  return Array.isArray(rows) ? rows : [];
+  ];
+  const rows = await CommunitySubmission.aggregate(pipeline);
+  return applyGroupedPublicationCounts(CommunitySubmission, pipeline, rows);
 }
 
 function _buildInferredDirectoryContact(sourceRow) {
@@ -2588,7 +2585,12 @@ async function _loadReporterDirectoryRows(req) {
       acc.publishedStories += Number(row.publishedStories || 0);
       const last = _toDateOrNull(row.lastStoryAt || null);
       const current = _toDateOrNull(acc.lastStoryAt || null);
-      if (last && (!current || last > current)) acc.lastStoryAt = last.toISOString();
+      if (last && (!current || last > current)) {
+        acc.lastStoryAt = last.toISOString();
+        acc.lastStoryTitle = row.lastStoryTitle;
+      }
+      const first = _toDateOrNull(row.firstStoryAt);
+      if (first && (!acc.firstStoryAt || first < acc.firstStoryAt)) acc.firstStoryAt = first;
       return acc;
     }, { totalStories: 0, approvedStories: 0, pendingStories: 0, rejectedStories: 0, withdrawnStories: 0, publishedStories: 0, lastStoryAt: null });
     return _buildCompactDirectoryRow(contact, mergedStats);
@@ -3055,16 +3057,16 @@ function _buildReporterProfileContract(contact, profile, methods, tasks, activit
       rejectedStories: Number(row?.rejectedStories ?? profileStats.rejectedStories ?? 0),
       withdrawnStories: Number(row?.withdrawnStories ?? profileStats.withdrawnStories ?? 0),
       publishedStories: Number(row?.publishedStories ?? profileStats.publishedStories ?? 0),
-      firstStoryAt: _toIsoOrNull(contact?.stats?.firstStoryAt || null),
+      firstStoryAt: _toIsoOrNull(row?.firstStoryAt || submissionStats?.stats?.firstStoryAt || null),
       lastStoryAt: _toIsoOrNull(row?.lastStoryAt || profileStats.lastStoryAt || null),
-      lastSubmissionAt: _toIsoOrNull(row?.lastSubmissionAt || contact?.stats?.lastSubmissionAt || profileStats.lastStoryAt || null),
-      lastSubmission: _toIsoOrNull(row?.lastSubmissionAt || contact?.stats?.lastSubmissionAt || profileStats.lastStoryAt || null),
-      lastStoryTitle: _firstNonEmptyString(row?.lastStoryTitle, contact?.stats?.lastStoryTitle, profileStats.lastStoryTitle),
+      lastSubmissionAt: _toIsoOrNull(row?.lastSubmissionAt || profileStats.lastStoryAt || null),
+      lastSubmission: _toIsoOrNull(row?.lastSubmissionAt || profileStats.lastStoryAt || null),
+      lastStoryTitle: _firstNonEmptyString(row?.lastStoryTitle, submissionStats?.stats?.lastStoryTitle),
     },
     stories: Number(row?.totalStories ?? profileStats.totalStories ?? 0),
     approved: Number(row?.approvedStories ?? profileStats.approvedStories ?? 0),
     pending: Number(row?.pendingStories ?? profileStats.pendingStories ?? 0),
-    lastSubmission: _toIsoOrNull(row?.lastSubmissionAt || contact?.stats?.lastSubmissionAt || profileStats.lastStoryAt || null),
+    lastSubmission: _toIsoOrNull(row?.lastSubmissionAt || profileStats.lastStoryAt || null),
     profile: profile ? {
       id: String(profile._id),
       status: _normalizeStatusToken(profile.status) || 'active',
@@ -3102,13 +3104,16 @@ function _buildReporterProfileContract(contact, profile, methods, tasks, activit
 
 async function _buildReporterDrawerPayload(contact) {
   const profileQuery = ReporterProfile.findOne({ $or: [{ reporterContactId: contact._id }, { primaryEmail: _normalizeEmail(contact.email || null) }] }).lean();
-  const submissionStatsPromise = deriveReporterStatsFromSubmissionsByEmail(contact.email || null).catch(() => null);
+  const submissionStatsPromise = deriveReporterDirectoryStats(contact.email, contact._id);
   const profile = await profileQuery;
 
   const [methods, tasks, activity, submissionStats, coverageAreas, beats] = await Promise.all([
     profile ? ReporterContactMethod.find({ profileId: profile._id }).sort({ isPrimary: -1, createdAt: -1 }).lean() : Promise.resolve([]),
     profile ? ReporterTask.find({ profileId: profile._id, archived: { $ne: true } }).sort({ updatedAt: -1 }).limit(20).lean() : Promise.resolve([]),
-    profile ? ReporterActivityLog.find({ profileId: profile._id }).sort({ createdAt: -1 }).limit(20).lean() : Promise.resolve([]),
+    profile ? ReporterActivityLog.aggregate([
+      { $match: { profileId: profile._id } }, { $sort: { createdAt: -1 } },
+      ...editorialReferenceStages(CommunitySubmission.collection.name, '$metadata.submissionId', true), { $limit: 20 },
+    ]) : Promise.resolve([]),
     submissionStatsPromise,
     profile ? ReporterCoverage.find({ profileId: profile._id }).sort({ isPrimary: -1, updatedAt: -1 }).lean() : Promise.resolve([]),
     profile ? ReporterBeat.find({ profileId: profile._id }).sort({ createdAt: -1 }).lean() : Promise.resolve([]),
@@ -3350,43 +3355,52 @@ async function updateReporterContactDirectoryProfile(req, res) {
       return _jsonError(res, 404, { code: 'CONTACT_NOT_FOUND', message: 'Reporter contact not found' });
     }
 
-    const nextContact = _applyDirectoryManualUpdateToContact({ ...contact }, req.body, req.admin || { email: actor });
-    const set = {
-      fullName: nextContact.fullName,
-      email: nextContact.email,
-      emailLower: nextContact.emailLower,
-      phoneFull: nextContact.phoneFull,
-      phoneNumber: nextContact.phoneNumber,
-      whatsappNumber: nextContact.whatsappNumber,
-      alternatePhone: nextContact.alternatePhone,
-      cityTownVillage: nextContact.cityTownVillage,
-      districtName: nextContact.districtName,
-      stateName: nextContact.stateName,
-      country: nextContact.country,
-      areaName: nextContact.areaName,
-      primaryBeat: nextContact.primaryBeat,
-      verificationLevel: nextContact.verificationLevel,
-      reporterType: nextContact.reporterType,
-      status: nextContact.status,
-      notes: nextContact.notes,
-      directoryManualOverrides: nextContact.directoryManualOverrides,
-      updatedAt: new Date(),
-    };
-
-    Object.keys(set).forEach((key) => set[key] === undefined && delete set[key]);
-
+    // A directory PATCH must not write back a stale account/mailbox/standing snapshot.
+    const { directoryManualOverrides, ...set } = _applyDirectoryManualUpdateToContact({}, req.body, req.admin || { email: actor });
     if (!Object.keys(set).length) {
       return _jsonError(res, 400, { code: 'NO_UPDATES', message: 'No supported fields supplied for update' });
     }
-
-    await ReporterContact.updateOne({ _id: id }, { $set: set });
+    const filter = { _id: id };
+    const update = { $set: set };
+    if (Object.hasOwn(set, 'email')) {
+      if (typeof req.body.email !== 'string' || !canonicalMailbox({ email: set.email })) return _jsonError(res, 400, { code: 'INVALID_CONTACT_EMAIL', message: 'Invalid contact email.' });
+      if (set.email === _normalizeEmail(contact.email)) {
+        delete set.email;
+        delete set.emailLower;
+      } else {
+        const refuse = () => _jsonError(res, 409, { code: 'VERIFIED_EMAIL_CHANGE_REQUIRED', message: 'Use the verified reporter email-change flow or request identity reconciliation.' });
+        const oldMailbox = canonicalMailbox(contact);
+        if (contact.lastPortalLoginAt !== null || !isGeneration(contact.portalAuthVersion)
+          || contact.userId != null || contact.pendingPortalEmail || !oldMailbox
+          || (contact.reporterKey != null && typeof contact.reporterKey !== 'string')) return refuse();
+        const [previous, destination, session, story] = await Promise.all([
+          findMailboxCandidates(oldMailbox), findMailboxCandidates(set.email),
+          ReporterSession.exists({ reporterId: id }),
+          CommunitySubmission.collection.findOne({ $or: [{ submittedByAccountId: contact._id }, { reporterAccountId: contact._id }] }, { projection: { _id: 1 } }),
+        ]);
+        if (previous.length !== 1 || String(previous[0]._id) !== id || session || story) return refuse();
+        if (destination.length) return _jsonError(res, 409, { code: 'EMAIL_ALREADY_IN_USE', message: 'The destination is already associated with a contact.' });
+        // Once a first login wins its conditional write, a directory correction cannot follow it.
+        Object.assign(filter, { email: contact.email, emailLower: contact.emailLower ?? null,
+          reporterKey: contact.reporterKey ?? null, portalAuthVersion: contact.portalAuthVersion,
+          lastPortalLoginAt: { $type: 10 }, pendingPortalEmail: null, userId: null });
+        if (!contact.reporterKey || contact.reporterKey.includes('@')) set.reporterKey = set.email;
+        update.$inc = { portalAuthVersion: 1 };
+      }
+    }
+    for (const [field, override] of Object.entries(directoryManualOverrides)) {
+      set[`directoryManualOverrides.${field}`] = override;
+    }
+    const applied = await ReporterContact.updateOne(filter, update, { runValidators: true });
+    if (!applied.matchedCount) return _jsonError(res, 409, { code: 'CONTACT_CHANGED', message: 'Contact changed; refresh and retry.' });
     await logAudit(req, 'COMMUNITY_REPORTER_CONTACT_DIRECTORY_UPDATE', id, { entity: 'ReporterContact', fields: Object.keys(set), overrideReason: _firstNonEmptyString(req.body?.overrideReason, req.body?.reason, 'admin_update') });
 
     const fresh = await ReporterContact.findById(id).lean();
     const payload = await _buildReporterDrawerPayload(fresh);
     return res.status(200).json({ success: true, item: payload.row, profile: payload.profile });
   } catch (err) {
-    console.error('[ADMIN_COMMUNITY_REPORTER][contact-update] error', err?.message || err);
+    if (err?.code === 11000) return _jsonError(res, 409, { code: 'EMAIL_ALREADY_IN_USE', message: 'The destination is already associated with a contact.' });
+    console.error('[ADMIN_COMMUNITY_REPORTER][contact-update] failed');
     return res.status(500).json({ success: false, message: 'Failed to update reporter contact' });
   }
 }
@@ -4422,10 +4436,7 @@ async function getCommunityReporterAnalytics(req, res, next) {
     const limit = Math.min(limitRaw, 200);
     const skip = (page - 1) * limit;
 
-    const approvedStatuses = ['approved', 'approve', 'approved_final', 'approved_founder', 'approved_by_founder', 'approved_by_admin', 'app', 'published', 'publish', 'published_final'];
-    const publishedStatuses = ['published', 'publish', 'published_final'];
-    const pendingStatuses = ['new', 'pending', 'under_review', 'underreview', 'ai_reviewed', 'pending_founder', 'pending_founder_review', 'pendingfounder', 'pendingfounderreview', 'review'];
-    const rejectedStatuses = ['rejected', 'reject', 'trash', 'discarded', 'archived'];
+    const { approved: approvedStatuses, pending: pendingStatuses, rejected: rejectedStatuses } = COMMUNITY_REVIEW_LABELS;
     const withdrawnStatuses = ['withdrawn'];
 
     const pipeline = [
@@ -4490,7 +4501,6 @@ async function getCommunityReporterAnalytics(req, res, next) {
           pendingStories: { $sum: { $cond: [{ $in: ['$_statusNorm', pendingStatuses] }, 1, 0] } },
           rejectedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', rejectedStatuses] }, 1, 0] } },
           withdrawnStories: { $sum: { $cond: [{ $in: ['$_statusNorm', withdrawnStatuses] }, 1, 0] } },
-          publishedStories: { $sum: { $cond: [{ $in: ['$_statusNorm', publishedStatuses] }, 1, 0] } },
           lastStoryAt: { $max: '$createdAt' },
         },
       },
@@ -4500,6 +4510,7 @@ async function getCommunityReporterAnalytics(req, res, next) {
     ];
 
     const items = await CommunitySubmissionModel.aggregate(pipeline);
+    await applyGroupedPublicationCounts(CommunitySubmissionModel, pipeline, items);
     return res.json({ items, page, limit });
   } catch (err) {
     return next ? next(err) : res.status(500).json({ ok: false, message: 'Failed to load reporter analytics' });

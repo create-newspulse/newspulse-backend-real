@@ -20,7 +20,7 @@ const STATS_SCHEMA = new mongoose.Schema(
     withdrawnStories: { type: Number, default: 0 },
     publishedStories: { type: Number, default: 0 },
     lastStoryAt: { type: Date, default: null, index: true },
-    lastStoryTitle: { type: String, trim: true, default: null },
+    lastStoryTitle: { type: String, trim: true, default: null, select: false },
   },
   { _id: false }
 );

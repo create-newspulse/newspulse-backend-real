@@ -3,7 +3,7 @@ const express = require('express');
 const router = express.Router();
 
 const CommunityReporterSettings = require('../models/CommunityReporterSettings');
-const { requireAdminAuth } = require('../middleware/adminAuth');
+const { requireAdminAuth, requireFounderOnly } = require('../middleware/adminAuth');
 
 // GET  /api/admin/settings/community-reporter
 router.get(
@@ -35,7 +35,7 @@ router.get(
 // POST  /api/admin/settings/community-reporter
 router.post(
   '/settings/community-reporter',
-  requireAdminAuth,
+  requireFounderOnly,
   async (req, res) => {
     try {
       const { myCommunityStoriesEnabled } = req.body || {};

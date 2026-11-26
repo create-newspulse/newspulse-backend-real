@@ -182,15 +182,35 @@ test('publication keeps verified stale legacy duplicate copies hidden and preser
   const staleId = '607f1f77bcf86cd79943b999';
   state.rows.Article.push({
     _id: staleId, slug: 'obsolete-public-copy', translationGroupId: 'story-test-group',
-    sourceNewsId: ids[0], sourceArticleId: ids[0],
+    // A verified story-level copy, not a second edition-specific owner.
+    sourceArticleId: ids[0],
     status: 'published', publishedAt: publication, language: 'en',
   });
   const response = await state.request('post', `/api/articles/${ids[0]}/publish`, {});
   assert.equal(response.status, 200);
-  assert.equal(state.rows.Article.filter(doc => doc.status === 'published').length, 3);
+  assert.deepEqual(state.rows.Article.filter(doc => doc.status === 'published').map(doc => doc.sourceNewsId).sort(), [...ids].sort());
   const stale = state.rows.Article.find(doc => doc._id === staleId);
   assert.equal(stale.status, 'draft');
+  assert.equal(stale.slug, 'obsolete-public-copy');
+  assert.equal(stale.sourceArticleId, ids[0]);
+  assert.equal(Object.hasOwn(stale, 'sourceNewsId'), false);
   assert.equal(date(stale.publishedAt), date(publication));
+});
+
+test('republication rejects two copies claiming the same edition instead of choosing one to hide', async context => {
+  const state = installEditorialFixture(context);
+  const { ids, publication } = seedGroup(state);
+  state.rows.Article.push({
+    _id: '607f1f77bcf86cd79943b999', slug: 'obsolete-public-copy', translationGroupId: 'story-test-group',
+    sourceNewsId: ids[0], sourceArticleId: ids[0], status: 'published', publishedAt: publication, language: 'en',
+  });
+  const before = structuredClone(state.rows);
+  const response = await state.request('post', `/api/articles/${ids[0]}/publish`, {});
+  assert.equal(response.status, 409);
+  assert.match(response.body.message, /more than one public copy/i);
+  assert.deepEqual(state.rows, before);
+  assert.equal(state.transactions.at(-1).aborted, true);
+  assert.deepEqual(state.invalidations, []);
 });
 
 test('publication rejects an unowned legacy duplicate without hiding or adopting it', async context => {
@@ -378,18 +398,38 @@ for (const [label, gates] of [
     const state = installEditorialFixture(context);
     const { ids } = seedGroup(state, { sharedSlug: true });
     Object.assign(state.rows.News[2], gates);
+    const copy = state.rows.Article[0];
+    // Content Save preserves both absent legacy gates and explicitly stored false.
+    if (label === 'locked') copy.locked = false;
+    const originalCopy = structuredClone(copy);
+    for (const doc of [...state.rows.News, copy]) {
+      doc.translations.gu = { title: 'Sample', summary: 'Sample summary', content: 'Sample body' };
+      doc.translationStatus.gu = 'ready';
+    }
     const response = await state.request('put', `/api/articles/${ids[0]}`, { title: 'Revised public English title' });
     assert.equal(response.status, 200);
     for (const doc of [...state.rows.News, ...state.rows.Article]) {
       assert.equal(doc.translationStatus.gu, 'pending');
-      assert.ok(!doc.translations.gu?.content);
+      // News removes the bucket; an Article may retain a schema-shaped empty bucket.
+      for (const key of ['title', 'summary', 'content', 'generatedAt']) assert.equal(doc.translations.gu?.[key] ?? null, null);
+      assert.equal(doc.translationStatus.en, 'ready');
+      assert.equal(doc.translations.en.title, 'Revised public English title');
     }
     assert.equal(state.rows.Article.length, 1);
-    assert.notEqual(state.rows.Article[0].sourceNewsId, ids[2]);
-    assert.equal(state.rows.Article[0].locked, false);
+    const saved = state.rows.Article[0];
+    assert.equal(saved._id, originalCopy._id);
+    assert.equal(saved.sourceNewsId, ids[0]);
+    assert.equal(Object.hasOwn(saved, 'locked'), Object.hasOwn(originalCopy, 'locked'));
+    assert.equal(saved.locked, originalCopy.locked);
+    for (const [field, value] of Object.entries(gates)) assert.deepEqual(state.rows.News[2][field], value);
     const gu = await state.request('get', '/api/public/news?category=faith-culture&lang=gu&strictLocale=true', undefined, null);
     assert.equal(gu.status, 200);
     assert.equal(gu.body.total, 0);
+    assert.deepEqual(gu.body.items, []);
+    const en = await state.request('get', '/api/public/news?category=faith-culture&lang=en&strictLocale=true', undefined, null);
+    assert.equal(en.status, 200);
+    assert.equal(en.body.total, 1);
+    assert.equal(en.body.items[0].title, 'Revised public English title');
   });
 }
 
@@ -1041,14 +1081,30 @@ for (const status of ['published', 'draft']) {
   });
 }
 
-test('renaming an unowned legacy copy reuses it and invalidates old and new detail, category and topic paths', async context => {
+test('a published edit cannot rename or adopt an unowned legacy copy', async context => {
   const state = installEditorialFixture(context);
   const { ids } = seedGroup(state);
-  const copyId = state.rows.Article[0]._id;
   delete state.rows.Article[0].sourceNewsId;
   delete state.rows.Article[0].sourceArticleId;
   delete state.rows.Article[0].translationGroupId;
   delete state.rows.Article[0].translationKey;
+  const before = structuredClone(state.rows);
+  const response = await state.request('patch', `/api/articles/${ids[0]}`, {
+    slug: 'renamed-story', category: 'business', tags: ['new-topic'],
+    coverImage: { url: '/uploads/replacement.jpg', alt: 'New image' },
+  });
+  assert.equal(response.status, 409);
+  assert.equal(response.body.code, 'TRANSLATION_SOURCE_IDENTITY_INVALID');
+  assert.deepEqual(state.rows, before);
+  assert.deepEqual(state.invalidations, []);
+});
+
+test('an explicit verified rename reuses the copy and invalidates both detail, section and topic paths', async context => {
+  const state = installEditorialFixture(context);
+  const { ids } = seedGroup(state);
+  const identity = () => [...state.rows.News, ...state.rows.Article].map(({ _id, sourceNewsId, sourceArticleId, publishedAt }) =>
+    ({ _id, sourceNewsId, sourceArticleId, publishedAt }));
+  const before = structuredClone(identity());
   state.rows.EditorialTopic.push({
     _id: '507f1f77bcf86cd79943c999', slug: 'new-topic', articleTags: ['new-topic'], isActive: true,
   });
@@ -1057,16 +1113,22 @@ test('renaming an unowned legacy copy reuses it and invalidates old and new deta
     coverImage: { url: '/uploads/replacement.jpg', alt: 'New image' },
   });
   assert.equal(response.statusCode, 200);
-  assert.equal(state.rows.Article.length, 3);
-  assert.equal(state.rows.Article.find(doc => doc._id === copyId).slug, 'renamed-story');
+  assert.deepEqual(identity(), before);
+  assert.equal(state.rows.News[0].slug, 'renamed-story');
+  assert.equal(state.rows.Article[0].slug, 'renamed-story');
+  assert.equal(state.rows.Article[0].sourceNewsId, ids[0]);
+  assert.equal(state.rows.Article[0].category, 'business');
+  assert.deepEqual(state.rows.Article[0].tags, ['new-topic']);
+  assert.equal(state.rows.Article[0].coverImage.url, '/uploads/replacement.jpg');
   const { paths, tags } = state.invalidations.at(-1);
   for (const path of [
     '/', '/hi', '/gu', '/latest', '/hi/latest', '/gu/latest', '/search',
-    '/news/story-en', '/news/renamed-story',
-    '/category/faith-culture', '/category/business', '/hi/category/business', '/gu/category/business',
+    '/news/story-en', '/news/renamed-story', '/hi/news/story-hi', '/gu/news/story-gu',
+    '/faith-culture', '/hi/faith-culture', '/gu/faith-culture', '/business', '/hi/business', '/gu/business',
     '/topic/navratri-2026', '/hi/topic/navratri-2026', '/gu/topic/navratri-2026',
     '/topic/new-topic', '/hi/topic/new-topic', '/gu/topic/new-topic',
   ]) assert.ok(paths.includes(path), path);
+  assert.ok(!paths.some(path => path.includes('/category/')));
   for (const tag of ['article-detail', 'homepage', 'latest-stories', 'related-stories', 'search', 'editorial-topics']) {
     assert.ok(tags.includes(tag), tag);
   }
@@ -1087,10 +1149,13 @@ test('shared metadata edits invalidate previous categories and topic tags from e
   });
   assert.equal(response.status, 200);
   const { paths } = state.invalidations.at(-1);
-  for (const path of [
-    '/category/faith-culture', '/category/business', '/category/national',
-    '/topic/navratri-2026', '/topic/legacy-hindi-topic', '/topic/new-topic',
-  ]) assert.ok(paths.includes(path), path);
+  for (const prefix of ['', '/hi', '/gu']) {
+    for (const path of ['/faith-culture', '/business', '/national', '/topic/navratri-2026', '/topic/legacy-hindi-topic', '/topic/new-topic']) {
+      assert.ok(paths.includes(`${prefix}${path}`), `${prefix}${path}`);
+    }
+  }
+  assert.ok(!paths.some(path => path.includes('/category/')));
+  assert.ok(!paths.includes('/topic/unrelated'));
   assert.ok(state.rows.News.every(doc => doc.category === 'national' && doc.tags.includes('new-topic')));
 });
 
